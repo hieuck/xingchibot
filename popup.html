@@ -1,0 +1,133 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Xingchi · Tài khoản</title>
+    <link rel="stylesheet" href="popup.css">
+    <script src="popup.js" defer></script>
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand-mark" aria-hidden="true">X</div>
+      <div>
+        <h1>Xingchi</h1>
+        <p class="muted">Tài khoản & điểm danh</p>
+      </div>
+      <span id="account-count" class="count">— tài khoản</span>
+    </header>
+
+    <main>
+      <div id="feedback" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+
+      <section class="connect-panel" aria-labelledby="connect-title">
+        <h2 id="connect-title">Kết nối tài khoản</h2>
+        <p class="muted">Đăng nhập trên trang Xingchi, rồi quay lại đây để xác minh tài khoản.</p>
+        <div class="button-row">
+          <button id="add-account" class="button primary" type="button" disabled>Thêm tài khoản</button>
+          <button id="capture-account" class="button" type="button" disabled>Xác minh đăng nhập</button>
+        </div>
+        <p class="hint">Mỗi lần thêm, kiểm tra đúng ID và email trước khi xác nhận.</p>
+      </section>
+
+      <section id="candidate-panel" class="candidate-panel" aria-labelledby="candidate-title" hidden>
+        <p class="eyebrow">CHỜ XÁC NHẬN</p>
+        <h2 id="candidate-title" tabindex="-1">Đây có đúng tài khoản cần thêm?</h2>
+        <dl class="identity-grid">
+          <div><dt>ID đã xác minh</dt><dd id="candidate-id"></dd></div>
+          <div><dt>Email</dt><dd id="candidate-email"></dd></div>
+        </dl>
+        <form id="candidate-form">
+          <label for="candidate-label">Tên gợi nhớ</label>
+          <input id="candidate-label" name="label" type="text" maxlength="80" autocomplete="off" aria-describedby="label-hint" required>
+          <p id="label-hint" class="hint">Tên giúp phân biệt tài khoản; ID đã xác minh là danh tính được liên kết.</p>
+          <button id="confirm-account" class="button primary full-width" type="submit">Xác nhận thêm tài khoản</button>
+        </form>
+        <p class="hint">Tài khoản mới chưa bật tự điểm danh. Muốn đổi tài khoản, đăng nhập lại rồi xác minh lần nữa.</p>
+      </section>
+
+      <section aria-labelledby="accounts-title">
+        <div class="section-heading">
+          <h2 id="accounts-title" tabindex="-1">Tài khoản của bạn</h2>
+          <span id="enabled-count" class="muted">— đã bật</span>
+        </div>
+        <p id="loading" class="empty-state" role="status">Đang tải tài khoản…</p>
+        <div id="connection-error" class="empty-state" hidden>
+          <h3>Chưa tải được tài khoản</h3>
+          <p class="muted">Mở lại tiện ích hoặc thử kết nối lại.</p>
+          <button id="retry" class="button" type="button">Thử lại</button>
+        </div>
+        <div id="empty" class="empty-state" hidden>
+          <h3>Chưa có tài khoản</h3>
+          <p class="muted">Thêm tài khoản đầu tiên để xem số dư và trạng thái điểm danh.</p>
+        </div>
+        <ul id="accounts" class="account-list" aria-label="Danh sách tài khoản" aria-busy="true"></ul>
+      </section>
+
+      <section class="queue-panel" aria-labelledby="queue-title">
+        <div class="section-heading">
+          <h2 id="queue-title">Điểm danh lần lượt</h2>
+          <span id="queue-badge" class="badge">Chưa chạy</span>
+        </div>
+        <p id="queue-status" class="muted" role="status" aria-live="polite" aria-atomic="true">Chỉ chạy cho tài khoản bạn đã bật điểm danh.</p>
+        <div class="button-row">
+          <button id="start-all" class="button primary" type="button" disabled>Bắt đầu tất cả</button>
+          <button id="stop-queue" class="button" type="button" disabled>Dừng hàng đợi</button>
+        </div>
+        <p class="hint">Dừng ngăn lượt chưa gửi. Yêu cầu đang gửi có thể bị hủy; nếu trạng thái chưa rõ, hãy làm mới trước lần chạy tiếp theo.</p>
+      </section>
+    </main>
+
+    <footer>
+      <p>Kiểm tra tự động mỗi 60 phút cho tài khoản đã bật.</p>
+      <p>Sau khi đóng Chrome hoặc tải lại tiện ích, bạn cần kết nối lại tài khoản.</p>
+      <p>Thông tin tổng quan chỉ đọc. Không tự quay thưởng, mở hộp, đổi mã hay thanh toán.</p>
+    </footer>
+
+    <template id="account-template">
+      <li class="account-card">
+        <article>
+          <div class="account-heading">
+            <div class="account-identity">
+              <h3 class="account-label"></h3>
+              <p class="account-email muted"></p>
+              <p class="account-id hint"></p>
+            </div>
+            <span class="login-status badge"></span>
+          </div>
+          <div class="checkin-line">
+            <span class="checkin-status"></span>
+            <span class="updated-at hint"></span>
+          </div>
+          <p class="account-error notice" hidden></p>
+          <dl class="metrics">
+            <div><dt>Số dư</dt><dd class="balance"></dd></div>
+            <div><dt>Chi phí hôm nay</dt><dd class="cost"></dd></div>
+            <div><dt>Số dư riêng</dt><dd class="dedicated"></dd></div>
+            <div><dt>Quota hoàn hôm nay</dt><dd class="quota"></dd></div>
+            <div><dt>Vé quay</dt><dd class="spins"></dd></div>
+            <div><dt>Hộp quà</dt><dd class="boxes"></dd></div>
+          </dl>
+          <p class="data-note hint" hidden></p>
+          <label class="enable-control">
+            <input class="account-enable" type="checkbox">
+            <span>Tự điểm danh mỗi 60 phút</span>
+          </label>
+          <div class="account-actions">
+            <button class="refresh-account button" type="button">Làm mới</button>
+            <button class="run-checkin button" type="button">Kiểm tra & điểm danh</button>
+            <button class="remove-account button quiet-danger" type="button">Gỡ</button>
+          </div>
+          <div class="remove-prompt" hidden>
+            <p class="hint">Gỡ liên kết khỏi tiện ích? Tài khoản trên Xingchi vẫn được giữ.</p>
+            <div class="button-row">
+              <button class="confirm-remove button danger" type="button">Gỡ tài khoản</button>
+              <button class="cancel-remove button" type="button">Giữ lại</button>
+            </div>
+          </div>
+        </article>
+      </li>
+    </template>
+  </body>
+</html>

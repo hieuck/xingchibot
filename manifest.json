@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "XingchiBot",
+  "version": "0.1.0",
+  "description": "Điểm danh và theo dõi quota XingchiAPI cho nhiều tài khoản do bạn thêm.",
+  "minimum_chrome_version": "102",
+  "permissions": ["storage", "alarms"],
+  "host_permissions": ["https://xingchiapi.com/*"],
+  "background": { "service_worker": "service-worker.js" },
+  "action": { "default_title": "XingchiBot", "default_popup": "popup.html" },
+  "content_scripts": [
+    {
+      "matches": ["https://xingchiapi.com/*"],
+      "js": ["site-bridge.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "content_security_policy": { "extension_pages": "script-src 'self'; object-src 'self'" }
+}
