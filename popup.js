@@ -31,7 +31,6 @@
   let readInFlight = null;
   let readAgain = false;
   let wakeInFlight = null;
-  let lastWakeAt = 0;
 
   // Only known error codes become UI text; raw network errors can contain credentials.
   const errorMessages = {
@@ -159,7 +158,6 @@
     wakeInFlight = (async () => {
       try {
         if (!connected && !await readState()) return false;
-        lastWakeAt = Date.now();
         const response = await send('automation:wake');
         if (!response.state && !await readState()) return false;
         return true;
@@ -176,13 +174,6 @@
     }
   }
 
-  function wakeFromWindow() {
-    if (!connected || navigator.onLine === false || document.visibilityState === 'hidden'
-      || wakeInFlight || readInFlight || pendingActions.size > 0 || state.queue?.running
-      || state.accounts.some((account) => account.busy) || Date.now() - lastWakeAt < 1000) return;
-    void wakeAutomation();
-  }
-
   async function act(type, fields = {}, success = '') {
     const key = type === 'queue:stop' ? 'stop' : type === 'account:confirm' ? 'global' : fields.accountId || 'global';
     if (pendingActions.has(key)) return false;
@@ -193,7 +184,7 @@
       const response = await send(type, fields);
       if (!response.state) await readState();
       const shouldWake = type === 'account:toggle' || type === 'account:automation'
-        || type === 'account:confirm' || type === 'account:refresh';
+        || type === 'account:confirm';
       const wakeOk = !shouldWake || await wakeAutomation();
       const account = state.accounts.find((item) => item.accountId === fields.accountId);
       const isJob = type === 'account:refresh' || type === 'checkin:run';
@@ -550,7 +541,7 @@
   ui.candidateLabel.addEventListener('input', () => ui.candidateLabel.setCustomValidity(''));
   ui.start.addEventListener('click', () => { void act('queue:start', {}, 'Đã bắt đầu hàng đợi điểm danh/spin theo lựa chọn từng tài khoản.'); });
   ui.stop.addEventListener('click', () => { void act('queue:stop', {}, 'Đã yêu cầu dừng các lượt chưa gửi.'); });
-  ui.retry.addEventListener('click', () => { ui.loading.hidden = false; ui.error.hidden = true; void wakeAutomation(); });
+  ui.retry.addEventListener('click', () => { ui.loading.hidden = false; ui.error.hidden = true; void readState(); });
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !removingId) return;
     const refs = cards.get(removingId);
@@ -566,10 +557,10 @@
       }
     });
   }
-  window.addEventListener('online', wakeFromWindow);
-  window.addEventListener('focus', wakeFromWindow);
   // Đọc trạng thái ngay để không trễ UI; nạp collapse trước render đầu tiên để
-  // lần mở popup đúng đúng trạng thái người dùng đã chọn.
-  void wakeAutomation();
+  // lần mở popup đúng trạng thái người dùng đã chọn.
+  // Chỉ đọc state ở đây — mở/focus popup KHÔNG được kích hoạt automation
+  // (luồng event-driven: alarm/startup/install + lệnh người dùng rõ ràng).
+  void readState();
   void (async () => { await loadCollapsedState(); render(); })();
 })();

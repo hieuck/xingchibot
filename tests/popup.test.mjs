@@ -152,48 +152,44 @@ function popup({ initial = baseState(), handle } = {}) {
   };
 }
 
-test('initialization loads state before waking and coalesces focus/online events', async () => {
-  // Catches a wake before the first state read or two wakes for one popup activation.
-  const read = deferred();
-  const wake = deferred();
-  const app = popup({ handle: (message) => message.type === 'state:get' ? read.promise : wake.promise });
+test('opening or focusing the popup never wakes automation', async () => {
+  // Event-driven: mở/focus popup chỉ đọc state, không được kích hoạt check-in/spin.
+  let readResolve;
+  const read = new Promise((resolve) => { readResolve = resolve; });
+  let wakes = 0;
+  const app = popup({ handle: (message) => {
+    if (message.type === 'state:get') return read;
+    if (message.type === 'automation:wake') { wakes += 1; return { ok: true, state: baseState() }; }
+    return { ok: true, state: baseState() };
+  }});
   assert.deepEqual(app.messages.map(({ type }) => type), ['state:get']);
+  assert.equal(wakes, 0, 'mở popup không được wake automation');
   app.window.dispatch('focus');
   app.window.dispatch('online');
-  assert.equal(app.messages.length, 1);
-  read.resolve({ ok: true, state: baseState() });
+  assert.equal(wakes, 0, 'focus/online không được wake automation');
+  readResolve({ ok: true, state: baseState() });
   await flush();
-  assert.deepEqual(app.messages.map(({ type }) => type), ['state:get', 'automation:wake']);
-  app.window.dispatch('focus');
-  app.window.dispatch('online');
-  assert.equal(app.messages.length, 2);
-  wake.resolve({ ok: true, state: baseState() });
-  await flush();
-  app.window.dispatch('focus');
-  app.window.dispatch('online');
-  assert.equal(app.messages.length, 2);
-  app.advance(1001);
-  app.window.dispatch('focus');
-  app.window.dispatch('online');
-  await flush();
-  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 2);
+  assert.equal(wakes, 0, 'khi state xong cũng không được wake');
+  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 0);
 });
 
-test('failed initialization shows reconnect and retry reads before one wake', async () => {
+test('failed initialization shows reconnect; retry reads state without waking automation', async () => {
   let fail = true;
-  const app = popup({ handle: (message) => {
+  let wakes = 0;
+  const app = popup({ initial: baseState(), handle: (message) => {
+    if (message.type === 'automation:wake') { wakes += 1; return { ok: true, state: baseState() }; }
     if (message.type === 'state:get' && fail) throw new Error('offline');
     return { ok: true, state: baseState() };
   } });
   await flush();
   assert.equal(app.el('connection-error').hidden, false);
-  assert.equal(app.el('add-account').disabled, true);
   assert.deepEqual(app.messages.map(({ type }) => type), ['state:get']);
+  assert.equal(wakes, 0, 'lỗi init không được wake');
   fail = false;
   app.el('retry').dispatch('click');
-  app.window.dispatch('focus');
   await flush();
-  assert.deepEqual(app.messages.map(({ type }) => type), ['state:get', 'state:get', 'automation:wake']);
+  assert.equal(app.messages.filter(({ type }) => type === 'state:get').length, 2, 'retry đọc lại state');
+  assert.equal(wakes, 0, 'retry không được wake automation');
   assert.equal(app.el('connection-error').hidden, true);
 });
 
@@ -226,7 +222,7 @@ test('manual token is cleared before verification and account waits for ID/label
   app.el('candidate-form').dispatch('submit');
   await flush();
   assert.deepEqual(app.messages.find(({ type }) => type === 'account:confirm'), { type: 'account:confirm', accountId: '42', label: 'My manual account' });
-  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 2, 'Popup wakes automation after account confirmation');
+  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 1, 'confirm wakes once (no init wake)');
   assert.equal(input.value, '');
 });
 
@@ -280,7 +276,7 @@ test('manual submit cannot replace a candidate while its verification is in flig
   await flush();
 });
 
-test('toggle and refresh each wake automation after success while simultaneous wake requests coalesce', async () => {
+test('toggle wakes automation; refresh does not; concurrent mutations coalesce', async () => {
   const initial = baseState([readyAccount(), readyAccount({ accountId: '84', label: 'Second account' })]);
   let heldWake = null;
   const app = popup({ initial, handle: (message) => message.type === 'automation:wake' && heldWake
@@ -291,21 +287,24 @@ test('toggle and refresh each wake automation after success while simultaneous w
   enable.checked = false;
   enable.dispatch('change');
   await flush();
-  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 2);
+  // account:toggle là lệnh đổi trạng thái rõ ràng -> wake 1 lần (không có wake lúc mở popup).
+  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 1);
+  // account:refresh chỉ đọc dữ liệu, KHÔNG được kích hoạt check-in/spin của cả hàng đợi.
   first.querySelector('.refresh-account').dispatch('click');
   await flush();
-  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 3);
+  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 1, 'refresh không được wake automation');
+  // Hai mutation account:automation cùng lúc -> gộp thành 1 wake.
   heldWake = deferred();
   first.querySelector('.account-spin-enable').dispatch('change');
   app.el('accounts').children[1].querySelector('.reset-timezone').dispatch('change');
   await flush();
-  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 4, 'Concurrent mutations share one unscoped wake');
+  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 2, 'Concurrent mutations share one unscoped wake');
   heldWake.resolve({ ok: true, state: initial });
   await flush();
   assert.equal(first.querySelector('.account-spin-enable').disabled, false);
 });
 
-test('failed follow-up wake remains visible instead of being overwritten by mutation success', async () => {
+test('a failed follow-up wake stays visible instead of being overwritten by the next success', async () => {
   const initial = baseState([readyAccount()]);
   let wakeCount = 0;
   const app = popup({ initial, handle: (message) => {
@@ -313,7 +312,12 @@ test('failed follow-up wake remains visible instead of being overwritten by muta
     return { ok: true, state: initial };
   } });
   await flush();
+  // Mutation đầu: wake #1 thành công.
   app.el('accounts').children[0].querySelector('.reset-timezone').dispatch('change');
+  await flush();
+  assert.equal(app.el('feedback').dataset.tone, 'success');
+  // Mutation follow-up: wake #2 lỗi -> phải hiện error, không bị lấp bởi trạng thái thành công.
+  app.el('accounts').children[0].querySelector('.account-spin-enable').dispatch('change');
   await flush();
   assert.equal(app.el('feedback').dataset.tone, 'error');
 });
@@ -343,7 +347,7 @@ test('automation controls preserve account-specific messages and queue advances 
   timezone.dispatch('change');
   await flush();
   assert.deepEqual(app.messages.filter(({ type }) => type === 'account:automation').at(-1), { type: 'account:automation', accountId: '42', resetTimezone: 'UTC' });
-  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 3, 'Each settings mutation requests automation after acknowledgement');
+  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 2, 'Two settings mutations each wake; no init wake');
   app.el('start-all').dispatch('click');
   await flush();
   assert.ok(app.messages.some(({ type }) => type === 'queue:start'));
