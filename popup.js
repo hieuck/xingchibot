@@ -261,6 +261,7 @@
     const collapsed = Boolean(collapsedIds[accountId]);
     refs.card.classList.toggle('is-collapsed', collapsed);
     refs.details.hidden = collapsed;
+    if (refs.collapsedBalance) refs.collapsedBalance.hidden = !collapsed;
     refs.toggle.setAttribute('aria-expanded', String(!collapsed));
     refs.toggle.setAttribute('aria-label', collapsed ? 'Mở rộng tài khoản' : 'Thu gọn tài khoản');
   }
@@ -280,6 +281,7 @@
       run: find('.run-checkin'), remove: find('.remove-account'), prompt: find('.remove-prompt'),
       confirmRemove: find('.confirm-remove'), cancelRemove: find('.cancel-remove'),
       toggle: find('.account-toggle'), details: find('.account-details'),
+      switch: find('.account-switch'), collapsedBalance: find('.account-collapsed-balance'),
     };
     if (!refs.toggle) refs.toggle = { addEventListener() {}, setAttribute() {} };
     if (!refs.details) refs.details = { hidden: false };
@@ -316,14 +318,12 @@
     });
     refs.confirmRemove.addEventListener('click', () => { void act('account:remove', { accountId }, 'Đã gỡ tài khoản khỏi tiện ích.'); });
     refs.toggle.addEventListener('click', () => {
-      const collapsed = refs.card.classList.toggle('is-collapsed');
-      const expanded = !collapsed;
-      refs.toggle.setAttribute('aria-expanded', String(expanded));
-      refs.toggle.setAttribute('aria-label', expanded ? 'Thu gọn tài khoản' : 'Mở rộng tài khoản');
-      if (collapsed) collapsedIds[accountId] = true;
-      else delete collapsedIds[accountId];
+      if (collapsedIds[accountId]) delete collapsedIds[accountId];
+      else collapsedIds[accountId] = true;
       if (storage) void storage.set({ [COLLAPSED_KEY]: collapsedIds });
+      applyCollapsedState(refs, accountId);
     });
+    if (refs.switch) refs.switch.addEventListener('click', () => { void act('account:switch', { accountId }, 'Đã chuyển trang nguồn sang tài khoản này.'); });
     cards.set(accountId, refs);
     return refs;
   }
@@ -358,6 +358,8 @@
     const dedicated = dashboard.dedicatedBalance || {};
     const rebate = dashboard.welfare?.rebate;
     refs.balance.textContent = amount(profile.balance);
+    if (refs.collapsedBalance) refs.collapsedBalance.textContent = `Số dư ${amount(profile.balance)}`;
+
     const usageAt = typeof account.usageCheckedAt === 'string' ? new Date(account.usageCheckedAt) : null;
     const today = new Date();
     const currentUsage = usageAt && usageAt.getFullYear() === today.getFullYear()

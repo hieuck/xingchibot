@@ -515,6 +515,53 @@ importScripts('insights.js');
     try { return new URL(tab.url).origin === SITE_ORIGIN; } catch { return false; }
   }
 
+  // True for the auth endpoints (login/register), which must be left before switching.
+  function isAuthPageUrl(url) {
+    try {
+      const path = new URL(url).pathname;
+      return path === '/login' || path === '/register' || path.startsWith('/login/') || path.startsWith('/register/');
+    } catch { return false; }
+  }
+
+  // Switch the open source page to an account by installing that account's session
+  // (localStorage.auth_token) and reloading it. If the user is on a real page (e.g. /usage)
+  // that same route is kept and reloaded as the new account; only /login and /register
+  // bounce to /dashboard. The extension keeps per-account tokens for API calls, so this
+  // only changes the browser's site session, not automation.
+  async function switchSourceAccount(accountId) {
+    const account = accounts.get(accountId);
+    if (!account) fail('UNKNOWN_ACCOUNT');
+    if (account.status !== 'ready') fail('LOGIN_EXPIRED');
+    const token = await readToken(accountId);
+    if (!validToken(token)) fail('NO_TOKEN');
+    const tabs = await chrome.tabs.query({ url: `${SITE_ORIGIN}/*` });
+    const target = tabs.find((tab) => tab.active)
+      || tabs.find((tab) => !isAuthPageUrl(tab.url))
+      || tabs[0];
+    let tabId;
+    let windowId;
+    if (target) {
+      tabId = target.id;
+      windowId = target.windowId;
+      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+    } else {
+      const created = await chrome.tabs.create({ url: SITE_ORIGIN + '/dashboard', active: true });
+      tabId = created.id;
+      windowId = created.windowId;
+    }
+    await waitForTabComplete(tabId);
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      func: (value) => { try { localStorage.setItem('auth_token', value); } catch {} },
+      args: [token],
+    });
+    const url = (await chrome.tabs.get(tabId)).url || '';
+    if (isAuthPageUrl(url)) await chrome.tabs.update(tabId, { url: SITE_ORIGIN + '/dashboard' });
+    else await chrome.tabs.reload(tabId);
+    try { if (windowId != null && chrome.windows?.update) await chrome.windows.update(windowId, { focused: true }); } catch {}
+    await publish();
+  }
+
   function currentPending() {
     if (!pending) fail('NO_PENDING_TAB');
     if (pending.expiresAt <= Date.now()) fail('CAPTURE_EXPIRED');
@@ -1178,6 +1225,9 @@ importScripts('insights.js');
       case 'account:automation':
         if (!accountId) fail('INVALID_MESSAGE');
         await changeAutomation(accountId, message); break;
+      case 'account:switch':
+        if (!accountId) fail('INVALID_MESSAGE');
+        await switchSourceAccount(accountId); break;
       case 'account:refresh':
       case 'checkin:run': {
         if (!accountId) fail('INVALID_MESSAGE');

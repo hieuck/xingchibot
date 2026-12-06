@@ -98,6 +98,16 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
         return clone(tab);
       },
       async reload(id) { reloads.push(id); actions.push(`reload:${id}`); },
+      async query(queryInfo) {
+        const pattern = queryInfo?.url;
+        return [...tabs.values()]
+          .filter((tab) => {
+            if (!pattern) return true;
+            if (pattern.endsWith('/*')) return (tab.url || '').startsWith(pattern.slice(0, -1));
+            return tab.url === pattern;
+          })
+          .map(clone);
+      },
       async sendMessage(id, message, options) {
         const tab = tabs.get(id);
         assert.equal(options.frameId, 0);
@@ -127,7 +137,7 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
           } };
           const fnAsText = fn.toString();
           const runner = new Function('localStorage', `"use strict"; return (${fnAsText});`);
-          try { runner(sandbox.localStorage)(); } catch { /* ignore */ }
+          try { runner(sandbox.localStorage)(...(injection.args || [])); } catch { /* ignore */ }
         }
         return { result: undefined };
       },
@@ -1640,4 +1650,29 @@ test('journal reads prune expired entries from disk without writing the same jou
   h.advance(31 * 86400000);
   assert.deepEqual((await h.state()).history, []);
   assert.deepEqual(h.chrome.storage.local.data['xingchi.insights.v1'].history, []);
+});
+
+test('account:switch loads the source page as the clicked account', async () => {
+  const h = await harness();
+  await h.add(1206); await h.add(1207);
+  await h.enable('1206'); await h.enable('1207');
+  const result = await h.send({ type: 'account:switch', accountId: '1207' });
+  assert.equal(result.ok, true);
+  const switched = [...h.tabs.values()].find((tab) => (tab.url || '').includes('xingchiapi.com') && tab.store.get('auth_token') === 'synthetic-token-1207');
+  assert.ok(switched, 'a source tab must carry the clicked account token');
+  assert.match(switched.url, /\/dashboard/);
+});
+
+test('account:switch keeps the current source route instead of forcing /dashboard', async () => {
+  const h = await harness();
+  await h.add(1206); await h.add(1207);
+  await h.enable('1206'); await h.enable('1207');
+  const tabId = [...h.tabs.keys()][0];
+  await h.chrome.tabs.update(tabId, { url: 'https://xingchiapi.com/usage' });
+  const result = await h.send({ type: 'account:switch', accountId: '1207' });
+  assert.equal(result.ok, true);
+  const onUsage = [...h.tabs.values()].find((tab) => (tab.url || '').includes('/usage'));
+  assert.ok(onUsage, 'the source tab should stay on /usage');
+  assert.equal(onUsage.store.get('auth_token'), 'synthetic-token-1207');
+  assert.doesNotMatch(onUsage.url, /\/dashboard/);
 });

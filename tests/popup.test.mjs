@@ -369,3 +369,35 @@ test('popup opens the aggregate dashboard without a follow-up automation wake an
   assert.match(html, /Token được lưu trong kho riêng của tiện ích/);
 });
 
+test('switch account sends account:switch for the clicked account', async () => {
+  const initial = baseState([readyAccount(), readyAccount({ accountId: '84', label: 'Second account' })]);
+  const app = popup({ initial });
+  await flush();
+  const second = app.el('accounts').children[1];
+  second.querySelector('.account-switch').dispatch('click');
+  await flush();
+  assert.deepEqual(app.messages.find((message) => message.type === 'account:switch'), { type: 'account:switch', accountId: '84' });
+});
+
+test('collapsed card shows the compact balance and restores the full balance on expand', async () => {
+  const account = readyAccount({ dashboard: { checkin: { claimed_today: true }, lottery: { available_tickets: 0 }, profile: { balance: 123456 } } });
+  const app = popup({ initial: baseState([account]) });
+  await flush();
+  const card = app.el('accounts').children[0];
+  const toggle = card.querySelector('.account-toggle');
+  const collapsed = card.querySelector('.account-collapsed-balance');
+  const details = card.querySelector('.account-details');
+  const full = card.querySelector('.balance');
+  assert.equal(details.hidden, false);
+  assert.equal(collapsed.hidden, true);
+  toggle.dispatch('click');
+  await flush();
+  assert.equal(details.hidden, true);
+  assert.equal(collapsed.hidden, false);
+  assert.equal(collapsed.textContent, `Số dư ${full.textContent}`);
+  assert.ok(/\d/.test(full.textContent));
+  toggle.dispatch('click');
+  await flush();
+  assert.equal(details.hidden, false);
+  assert.equal(collapsed.hidden, true);
+});
