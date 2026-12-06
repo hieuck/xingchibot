@@ -11,6 +11,7 @@ importScripts('insights.js');
   const INSIGHTS_KEY = 'xingchi.insights.v1';
   const insightsAPI = globalThis.XingchiInsights;
   const TOKEN_PREFIX = 'xingchi.token.';
+  const REFRESH_PREFIX = 'xingchi.refresh.';
   const ALARM_NAME = 'xingchi.reset';
   const RESET_ZONES = { 'Asia/Shanghai': 8, 'Asia/Ho_Chi_Minh': 7, UTC: 0 };
   const DEFAULT_RESET_ZONE = 'Asia/Shanghai';
@@ -362,9 +363,28 @@ importScripts('insights.js');
       .then(() => store(() => chrome.storage.session.remove(tokenKey(accountId))));
   }
 
+  const refreshKey = (accountId) => REFRESH_PREFIX + accountId;
+  async function readRefreshToken(accountId) {
+    return (await chrome.storage.local.get(refreshKey(accountId)))[refreshKey(accountId)] ?? null;
+  }
+  function writeRefreshToken(accountId, value) {
+    if (!validToken(value)) return Promise.resolve();
+    return store(() => chrome.storage.local.set({ [refreshKey(accountId)]: value }))
+      .then(() => store(() => chrome.storage.session.remove(refreshKey(accountId))));
+  }
+  async function clearRefreshToken(accountId) {
+    await store(() => chrome.storage.local.remove(refreshKey(accountId)));
+    await store(() => chrome.storage.session.remove(refreshKey(accountId)));
+  }
+  async function saveSession(accountId, token, refreshToken) {
+    await writeToken(accountId, token);
+    if (validToken(refreshToken)) await writeRefreshToken(accountId, refreshToken);
+    else await clearRefreshToken(accountId);
+  }
   async function clearToken(accountId) {
     await store(() => chrome.storage.local.remove(tokenKey(accountId)));
     await store(() => chrome.storage.session.remove(tokenKey(accountId)));
+    await clearRefreshToken(accountId);
   }
 
   function saveMetadata() {
@@ -509,6 +529,46 @@ importScripts('insights.js');
       if (error instanceof WorkerError) throw error;
       fail(timedOut ? 'TIMEOUT' : controller.signal.aborted ? 'CANCELLED' : 'REQUEST_FAILED');
     } finally { clearTimeout(timeout); }
+  }
+
+  // Exchange the stored refresh token for a fresh access token (the site rotates the
+  // refresh token, so the new pair is persisted). Returns false when there is no usable
+  // refresh token or the exchange fails; callers then treat the session as expired.
+  async function refreshSession(accountId) {
+    const refreshToken = await readRefreshToken(accountId);
+    if (!validToken(refreshToken)) return false;
+    try {
+      const response = await fetch(API_ROOT + '/auth/refresh', {
+        method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+      });
+      if (!response.ok) return false;
+      const payload = await response.json();
+      const data = payload?.data ?? payload;
+      const access = data?.access_token ?? data?.accessToken;
+      const nextRefresh = data?.refresh_token ?? data?.refreshToken ?? refreshToken;
+      if (!validToken(access)) return false;
+      await saveSession(accountId, access, nextRefresh);
+      return true;
+    } catch { return false; }
+  }
+
+  // Run a management call with the account's current access token, refreshing once on
+  // 401 when a refresh token is available. Used by the long-running operations (check-in,
+  // spin, dashboard refresh) so a mid-session expiry recovers instead of ending the job.
+  async function authedRequest(accountId, path, method = 'GET', controller = new AbortController(), timezone = browserTimezone()) {
+    let token = await readToken(accountId);
+    if (!validToken(token)) fail('LOGIN_EXPIRED');
+    try {
+      return await request(path, token, method, controller, timezone);
+    } catch (error) {
+      if (error?.code !== 'LOGIN_EXPIRED') throw error;
+      if (!await refreshSession(accountId)) throw error;
+      token = await readToken(accountId);
+      if (!validToken(token)) throw error;
+      return await request(path, token, method, controller, timezone);
+    }
   }
 
   function loginTab(tab) {
@@ -657,7 +717,7 @@ importScripts('insights.js');
     await publish();
   }
 
-  async function autoDetectToken(token) {
+  async function autoDetectToken(token, refreshToken) {
     if (typeof token !== 'string' || !validToken(token)) return;
     if (captureBusy || confirmationBusy) return;
     // Prevent duplicate verification for the same token.
@@ -672,7 +732,7 @@ importScripts('insights.js');
         existing.revision = ++revisionSequence;
         existing.controller?.abort();
         existing.status = 'needs-login';
-        await writeToken(identity.id, token);
+        await saveSession(identity.id, token, refreshToken);
         existing.status = 'ready';
         existing.identity = identity;
         await saveMetadata();
@@ -691,7 +751,7 @@ importScripts('insights.js');
           automationNotBefore: 0,
           revision: ++revisionSequence, status: 'ready', busy: false, controller: null, dashboard: null, usage: null,
         });
-        await writeToken(identity.id, token);
+        await saveSession(identity.id, token, refreshToken);
         await saveMetadata();
         await recordActivity({ accountId: identity.id, action: 'connection', outcome: 'added', source: 'auto-confirm' });
         pending = null;
@@ -701,7 +761,7 @@ importScripts('insights.js');
         // New account: set up pending confirmation with auto-detected token.
         const candidate = { tabId: null, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: identity.id, identity };
         pending = candidate;
-        await store(() => chrome.storage.session.set({ [PENDING_KEY]: { ...candidate, token } }));
+        await store(() => chrome.storage.session.set({ [PENDING_KEY]: { ...candidate, token, refreshToken } }));
         await publish();
       }
     } catch (error) {
@@ -750,6 +810,7 @@ importScripts('insights.js');
       if (!captured?.ok) fail(captured?.code === 'NO_TOKEN' ? 'NO_TOKEN' : 'CAPTURE_FAILED');
       if (captured.nonce !== candidate.nonce) fail('CAPTURE_FAILED');
       if (!validToken(captured.token)) fail('NO_TOKEN');
+      candidate.refreshToken = validToken(captured.refreshToken) ? captured.refreshToken : null;
       const identity = identityOf(await request('/user/profile', captured.token), captured.token);
       if (pending !== candidate || candidate.expiresAt <= Date.now()) fail('CAPTURE_EXPIRED');
       candidate.accountId = identity.id;
@@ -777,7 +838,7 @@ importScripts('insights.js');
       const previous = accounts.get(accountId);
       if (previous) { previous.revision = ++revisionSequence; previous.controller?.abort(); previous.status = 'needs-login'; }
       const previousRevision = previous?.revision;
-      await writeToken(accountId, stored.token);
+      await saveSession(accountId, stored.token, stored.refreshToken);
       if (pending !== candidate || accounts.get(accountId) !== previous || previous?.revision !== previousRevision) {
         await clearToken(accountId);
         fail('CANCELLED');
@@ -874,7 +935,7 @@ importScripts('insights.js');
     if (!force && account.dashboard?.checkin?.claimed_today === true && Date.parse(account.nextCheckinAt) > Date.now()) {
       return { kind: 'already-claimed' };
     }
-    const status = await request('/user/checkin', token, 'GET', controller, account.resetTimezone);
+    const status = await authedRequest(account.accountId, '/user/checkin', 'GET', controller, account.resetTimezone);
     assertCurrent(account, revision, generation, kind);
     account.dashboard = account.dashboard || {};
     rememberCheckin(account, status, token);
@@ -891,13 +952,13 @@ importScripts('insights.js');
     account.checkinPendingUntil = checkinReset(account);
     await saveMetadata();
     let alreadyClaimed = false;
-    try { await request('/user/checkin', token, 'POST', controller); }
+    try { await authedRequest(account.accountId, '/user/checkin', 'POST', controller); }
     catch (error) {
       if (error.code !== 'CHECKIN_ALREADY_CLAIMED') throw error;
       alreadyClaimed = true;
     }
     assertCurrent(account, revision, generation, kind);
-    const verified = await request('/user/checkin', token, 'GET', controller, account.resetTimezone);
+    const verified = await authedRequest(account.accountId, '/user/checkin', 'GET', controller, account.resetTimezone);
     assertCurrent(account, revision, generation, kind);
     rememberCheckin(account, verified, token);
     await saveMetadata();
@@ -907,7 +968,7 @@ importScripts('insights.js');
   async function spinTask(account, token, controller, revision, generation, kind, resume = false) {
     if (!account.spinEnabled) return { kind: 'disabled', count: 0 };
     account.dashboard = account.dashboard || {};
-    let status = await request('/lottery', token, 'GET', controller, account.resetTimezone);
+    let status = await authedRequest(account.accountId, '/lottery', 'GET', controller, account.resetTimezone);
     assertCurrent(account, revision, generation, kind);
     account.dashboard.lottery = metrics(status, token);
     let count = 0;
@@ -953,9 +1014,9 @@ importScripts('insights.js');
       await saveMetadata();
       let result;
       try {
-        result = await request('/lottery/draw', token, 'POST', controller);
+        result = await authedRequest(account.accountId, '/lottery/draw', 'POST', controller);
         assertCurrent(account, revision, generation, kind);
-        status = await request('/lottery', token, 'GET', controller, account.resetTimezone);
+        status = await authedRequest(account.accountId, '/lottery', 'GET', controller, account.resetTimezone);
         assertCurrent(account, revision, generation, kind);
       } catch (error) {
         account.lastSpinResult = { kind: 'uncertain', count };
@@ -998,7 +1059,7 @@ importScripts('insights.js');
     account.error = null;
     try {
       await publish();
-      const profile = await request('/user/profile', token, 'GET', controller);
+      const profile = await authedRequest(accountId, '/user/profile', 'GET', controller);
       assertCurrent(account, revision, generation, kind);
       if (identityOf(profile, token).id !== accountId) fail('IDENTITY_MISMATCH');
       account.dashboard = account.dashboard || {};
@@ -1008,7 +1069,7 @@ importScripts('insights.js');
         for (const [section, path] of SECTIONS) {
           assertCurrent(account, revision, generation, kind);
           try {
-            const data = await request(path, token, 'GET', controller, section === 'checkin' || section === 'lottery' ? account.resetTimezone : browserTimezone());
+            const data = await authedRequest(accountId, path, 'GET', controller, section === 'checkin' || section === 'lottery' ? account.resetTimezone : browserTimezone());
             assertCurrent(account, revision, generation, kind);
             if (section === 'checkin') rememberCheckin(account, data, token);
             else account.dashboard[section] = metrics(data, token);
@@ -1264,7 +1325,7 @@ importScripts('insights.js');
       return false;
     }
     if (message?.type === 'site:token-detected' && typeof message.token === 'string') {
-      void autoDetectToken(message.token);
+      void autoDetectToken(message.token, message.refreshToken);
       return false;
     }
     handle(message, sender).then(sendResponse, (error) => {

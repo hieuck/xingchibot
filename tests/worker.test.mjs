@@ -116,7 +116,7 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
           return { ok: true };
         }
         assert.equal(message.type, 'site:capture');
-        return { ok: true, nonce: message.nonce, token: tab.token };
+                return { ok: true, nonce: message.nonce, token: tab.token, refreshToken: tab.refreshToken };
       },
     },
     scripting: {
@@ -168,7 +168,9 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     const token = options.headers.Authorization?.replace(/^Bearer /, '');
     const timezone = parsed.searchParams.get('timezone');
     parsed.searchParams.delete('timezone');
-    const record = { path: parsed.pathname.replace('/api/v1', '') + parsed.search, method: options.method || 'GET', token, at: now, timezone, headers: options.headers };
+    let body = null;
+    try { body = typeof options.body === 'string' ? JSON.parse(options.body) : null; } catch { body = null; }
+    const record = { path: parsed.pathname.replace('/api/v1', '') + parsed.search, method: options.method || 'GET', token, refreshToken: body?.refresh_token ?? null, at: now, timezone, headers: options.headers };
     requests.push(record);
     const overridden = await route?.(record, { profiles, claimed, lottery, options });
     if (overridden) return overridden;
@@ -236,12 +238,13 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     await tick();
     await idle();
   }
-  async function add(id, token = `synthetic-token-${id}`, label, enabled = false) {
-    profiles.set(token, { id, username: `Synthetic ${id}`, email: `synthetic-${id}@example.invalid`, balance: 10, token: 'server-echo-secret' });
-    assert.equal((await send({ type: 'account:add' })).ok, true);
-    const tab = [...tabs.values()].at(-1);
-    assert.equal(tab.url, 'https://xingchiapi.com/login');
-    tab.token = token;
+  async function add(id, token = `synthetic-token-${id}`, label, enabled = false, refreshToken = null) {
+      profiles.set(token, { id, username: `Synthetic ${id}`, email: `synthetic-${id}@example.invalid`, balance: 10, token: 'server-echo-secret' });
+      assert.equal((await send({ type: 'account:add' })).ok, true);
+      const tab = [...tabs.values()].at(-1);
+      assert.equal(tab.url, 'https://xingchiapi.com/login');
+      tab.token = token;
+      tab.refreshToken = refreshToken;
     const capture = await send({ type: 'account:capture' });
     assert.equal(capture.ok, true);
     assert.equal(capture.state.pending.accountId, String(id));
@@ -1353,7 +1356,7 @@ test('website senders cannot control the queue or retrieve account state', async
   assert.equal(h.requests.length, 0);
 });
 
-test('the site bridge reads only auth_token on an explicit trusted capture and never writes or touches DOM', async () => {
+test('the site bridge reads auth_token and refresh_token on an explicit trusted capture and never writes or touches DOM', async () => {
   let source;
   try { source = await readFile(bridgePath, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; source = ''; }
   const onMessage = event(); const sendMessage = event(); const reads = []; const responses = [];
@@ -1363,9 +1366,10 @@ test('the site bridge reads only auth_token on an explicit trusted capture and n
     localStorage: { getItem(key) { reads.push(key); return 'synthetic-bridge-token'; }, setItem() { assert.fail('No site writes'); } },
   });
   vm.runInContext(source, context, { filename: 'site-bridge.js' });
-  assert.equal(reads.length, 1, 'Auto-detect checks token once on load');
-  assert.equal(sendMessage.calls.length, 1, 'Auto-detect sends token once');
-  assert.equal(sendMessage.calls[0][0].type, 'site:token-detected');
+  assert.equal(reads.length, 2, 'Auto-detect reads both tokens once on load');
+    assert.equal(sendMessage.calls.length, 1, 'Auto-detect sends the session once');
+    assert.equal(sendMessage.calls[0][0].type, 'site:token-detected');
+    assert.equal(sendMessage.calls[0][0].refreshToken, 'synthetic-bridge-token', 'Auto-detect includes the refresh token');
   reads.length = 0; sendMessage.calls.length = 0;
   assert.equal(typeof onMessage.listeners[0], 'function', 'Bridge must listen for explicit capture');
   const listener = onMessage.listeners[0];
@@ -1374,9 +1378,69 @@ test('the site bridge reads only auth_token on an explicit trusted capture and n
   listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'synthetic-extension', url: 'chrome-extension://synthetic-extension/popup.html' }, (result) => responses.push(result));
   assert.equal(reads.length, 0, 'Manual capture only reads on explicit trusted request');
   listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'synthetic-extension', url: 'chrome-extension://synthetic-extension/service-worker.js' }, (result) => responses.push(result));
-  assert.deepEqual(reads, ['auth_token']);
+  assert.deepEqual(reads, ['auth_token', 'refresh_token']);
   assert.equal(responses.at(-1).token, 'synthetic-bridge-token');
-  assert.equal(responses.at(-1).nonce, 'synthetic-nonce');
+    assert.equal(responses.at(-1).refreshToken, 'synthetic-bridge-token');
+    assert.equal(responses.at(-1).nonce, 'synthetic-nonce');
+  });
+
+  test('an expired access token is renewed with the refresh token and the rotated pair is persisted', async () => {
+    let firstCheckin = true;
+    const h = await harness({
+      route: (record) => {
+        if (record.path === '/auth/refresh') {
+          return response({ refresh_token: 'synthetic-refresh-3001-new', access_token: 'synthetic-token-3001-new' });
+        }
+        if (record.path === '/user/checkin' && record.method === 'GET' && firstCheckin) {
+          firstCheckin = false;
+          return response(null, 401);
+        }
+        return undefined;
+      },
+    });
+    await h.add(3001, 'synthetic-token-3001', undefined, true, 'synthetic-refresh-3001');
+    h.profiles.set('synthetic-token-3001-new', { id: 3001, username: 'Synthetic 3001', email: 'synthetic-3001@example.invalid', balance: 10, token: 'server-echo-secret' });
+    h.requests.length = 0;
+    await h.send({ type: 'checkin:run', accountId: '3001' });
+    await h.idle();
+    const refreshCalls = h.requests.filter((request) => request.path === '/auth/refresh');
+    assert.equal(refreshCalls.length, 1, 'Refreshes once via /auth/refresh');
+    assert.equal(refreshCalls[0].refreshToken, 'synthetic-refresh-3001', 'Sends the stored rotation token');
+    const retried = h.requests.find((request) => request.path === '/user/checkin' && request.token === 'synthetic-token-3001-new');
+    assert.ok(retried, 'Retries the checkin with the renewed access token');
+    assert.equal(h.chrome.storage.local.data[tokenKey('3001')], 'synthetic-token-3001-new', 'Persists the renewed access token');
+    assert.equal(h.chrome.storage.local.data['xingchi.refresh.3001'], 'synthetic-refresh-3001-new', 'Persists the rotated refresh token');
+    assert.ok(!JSON.stringify([await h.state(), h.broadcasts]).includes('synthetic-refresh-3001-new'), 'Rotated refresh token stays out of snapshots/broadcasts');
+  });
+
+test('an expired token mid-spin is renewed and the spin retries with the new access token', async () => {
+  let firstLottery = true;
+  const h = await harness({
+    route: (record) => {
+      if (record.path === '/auth/refresh') {
+        return response({ refresh_token: 'synthetic-refresh-1307-new', access_token: 'synthetic-token-1307-new' });
+      }
+      if (record.path === '/lottery' && record.method === 'GET' && firstLottery) {
+        firstLottery = false;
+        return response(null, 401);
+      }
+      return undefined;
+    },
+  });
+  await h.add(1307, 'synthetic-token-1307', undefined, false, 'synthetic-refresh-1307');
+  h.profiles.set('synthetic-token-1307-new', { id: 1307, username: 'Synthetic 1307', email: 'synthetic-1307@example.invalid', balance: 10, token: 'server-echo-secret' });
+  h.requests.length = 0;
+  await h.send({ type: 'account:automation', accountId: '1307', spinEnabled: true });
+  await h.send({ type: 'automation:wake' });
+  await h.idle();
+  const refreshCalls = h.requests.filter((r) => r.path === '/auth/refresh');
+  assert.equal(refreshCalls.length, 1, 'Refreshes once mid-spin');
+  const drew = h.requests.filter((r) => r.path === '/lottery/draw' && r.method === 'POST');
+  assert.equal(drew.length, 2, 'Completes both spins after the renewal');
+  assert.ok(drew.every((r) => r.token === 'synthetic-token-1307-new'), 'All draws use the renewed access token');
+  assert.equal(h.chrome.storage.local.data[tokenKey('1307')], 'synthetic-token-1307-new', 'Persists the renewed access token');
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.1307'], 'synthetic-refresh-1307-new', 'Persists the rotated refresh token');
+  assert.ok(!JSON.stringify([await h.state(), h.broadcasts]).includes('synthetic-refresh-1307-new'), 'Rotated refresh token stays out of snapshots/broadcasts');
 });
 
 test('activity journal survives browser exit with the volatile area empty and never stores raw credentials', async () => {
