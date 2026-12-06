@@ -519,6 +519,8 @@
   }
   window.addEventListener('online', wakeFromWindow);
   window.addEventListener('focus', wakeFromWindow);
-  void loadCollapsedState();
+  // Đọc trạng thái ngay để không trễ UI; nạp collapse trước render đầu tiên để
+  // lần mở popup đúng đúng trạng thái người dùng đã chọn.
   void wakeAutomation();
+  void (async () => { await loadCollapsedState(); render(); })();
 })();

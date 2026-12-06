@@ -132,7 +132,9 @@ function popup({ initial = baseState(), handle } = {}) {
       local: {
         async get(keys) {
           const key = typeof keys === 'string' ? keys : Array.isArray(keys) ? keys[0] : Object.keys(keys ?? {})[0];
-          if (key && String(key).startsWith('xingchi.token.')) throw new Error('Popup must not access credential storage');
+          if (key && (String(key).startsWith('xingchi.token.') || key !== 'accountCollapsed' && !String(key).startsWith('accountCollapsed.'))) {
+            throw new Error('Popup must not access credential storage');
+          }
           return {};
         },
         async set() {},

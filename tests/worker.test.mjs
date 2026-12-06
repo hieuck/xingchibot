@@ -21,7 +21,7 @@ function event() {
   const listeners = [];
   const calls = [];
   const emit = (...args) => { calls.push(args); return Promise.resolve(); };
-  return { listeners, calls, emit, addListener: (listener) => listeners.push(listener) };
+  return { listeners, calls, emit, addListener: (listener) => listeners.push(listener), removeListener: (listener) => { const index = listeners.indexOf(listener); if (index >= 0) listeners.splice(index, 1); } };
 }
 
 function storageArea(initial = {}) {
@@ -41,13 +41,16 @@ function storageArea(initial = {}) {
   };
 }
 
-async function harness({ local = {}, session = {}, alarms: initialAlarms = [], route, timeoutRequests = false, localAccessLevel = true, sessionAccessLevel = true, notificationsGranted = false, initialTime = '2026-11-27T09:00:00Z' } = {}) {
+async function harness({ local = {}, session = {}, alarms: initialAlarms = [], route, timeoutRequests = false, localAccessLevel = true, sessionAccessLevel = true, notificationsGranted = false, initialTime = '2026-11-27T09:00:00Z', deferTabLoad = false } = {}) {
   let now = Date.parse(initialTime);
   let nextTab = 10;
   const requests = [];
   const broadcasts = [];
   const notices = [];
   const badges = [];
+  const reloads = [];
+  const injected = [];
+  const actions = [];
   const tabs = new Map();
   const alarms = new Map(initialAlarms.map((alarm) => [alarm.name, clone(alarm)]));
   const profiles = new Map();
@@ -73,16 +76,38 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     tabs: {
       onRemoved: event(), onUpdated: event(),
       async create(options) {
-        const tab = { id: nextTab++, url: options.url, token: null };
+        const tab = { id: nextTab++, url: options.url, token: null, status: deferTabLoad ? 'loading' : 'complete' };
         tabs.set(tab.id, tab);
         return clone(tab);
       },
       async get(id) { if (!tabs.has(id)) throw new Error('No tab'); return clone(tabs.get(id)); },
+      async reload(id) { reloads.push(id); actions.push(`reload:${id}`); },
       async sendMessage(id, message, options) {
         const tab = tabs.get(id);
         assert.equal(message.type, 'site:capture');
         assert.equal(options.frameId, 0);
         return { ok: true, nonce: message.nonce, token: tab.token };
+      },
+    },
+    scripting: {
+      async executeScript(injection) {
+        injected.push(injection);
+        actions.push(`inject:${injection.target?.tabId}`);
+        // Simulate the page context: the injected function runs and can read/write localStorage.
+        const fn = injection.func;
+        if (typeof fn === 'function') {
+          const store = new Map();
+          const sandbox = { localStorage: {
+            getItem: (k) => (store.has(k) ? store.get(k) : null),
+            setItem: (k, v) => store.set(k, v),
+            removeItem: (k) => store.delete(k),
+          } };
+          const fnAsText = fn.toString();
+          // Execute the injected function with the synthetic localStorage in scope.
+          const runner = new Function('localStorage', `"use strict";\n${fnAsText}\n`);
+          try { runner(sandbox.localStorage); } catch { /* ignore */ }
+        }
+        return { result: undefined };
       },
     },
     alarms: {
@@ -189,7 +214,14 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     assert.fail('Queue failed to become idle within the bounded test turns');
   }
   async function emit(source, ...args) { for (const listener of source.listeners) listener(...args); await tick(); return idle(); }
-  return { chrome, requests, broadcasts, notices, badges, tabs, alarms, profiles, claimed, lottery, logs, send, state, add, enable, idle, emit,
+  function completeTab(id) {
+    const tab = tabs.get(id);
+    if (!tab) return;
+    tab.status = 'complete';
+    const changeInfo = { status: 'complete' };
+    for (const listener of chrome.tabs.onUpdated.listeners) listener(id, changeInfo, clone(tab));
+  }
+  return { chrome, requests, broadcasts, notices, badges, reloads, injected, actions, tabs, alarms, profiles, claimed, lottery, logs, send, state, add, enable, idle, emit, completeTab,
     setTime: (iso) => { now = Date.parse(iso); }, advance: (milliseconds) => { now += milliseconds; } };
 }
 
@@ -230,6 +262,45 @@ test('missing session storage protection prevents account setup', async () => {
   assert.equal(result.error.code, 'STORAGE_UNAVAILABLE');
   assert.equal(h.tabs.size, 0);
   assert.equal(h.requests.length, 0);
+});
+
+test('adding an account logs out the previous session after the login tab loads, then reloads', async () => {
+  const h = await harness();
+  const result = await h.send({ type: 'account:add' });
+  assert.equal(result.ok, true);
+  const tab = [...h.tabs.values()].at(-1);
+  assert.equal(tab.url, 'https://xingchiapi.com/login');
+  // Inject + reload happen in order, both on the new tab.
+  assert.deepEqual(h.actions, [`inject:${tab.id}`, `reload:${tab.id}`]);
+  assert.equal(h.injected.length, 1);
+  // The injected snippet only drops the auth token, leaving other storage intact.
+  const store = new Map([['auth_token', 'old-session-token'], ['keepme', 'value']]);
+  const sandbox = { localStorage: {
+    getItem: (k) => (store.has(k) ? store.get(k) : null),
+    setItem: (k, v) => store.set(k, v),
+    removeItem: (k) => store.delete(k),
+  } };
+  const run = new Function('localStorage', `return (${h.injected[0].func.toString()});`);
+  run(sandbox.localStorage)();
+  assert.equal(store.has('auth_token'), false, 'Injected code must remove the old auth token');
+  assert.equal(store.get('keepme'), 'value', 'Injected code must not touch other keys');
+});
+
+test('adding an account waits for the login tab to load before injecting and reloading', async () => {
+  const h = await harness({ deferTabLoad: true });
+  const flush = async () => { for (let index = 0; index < 20; index += 1) { await Promise.resolve(); await new Promise((r) => setTimeout(r, 0)); } };
+  const pending = h.send({ type: 'account:add' });
+  await flush();
+  const tab = [...h.tabs.values()].at(-1);
+  assert.equal(tab.url, 'https://xingchiapi.com/login');
+  assert.equal(tab.status, 'loading');
+  // Chưa inject/reload trong khi trang còn đang load.
+  assert.deepEqual(h.actions, []);
+  h.completeTab(tab.id);
+  const result = await pending;
+  assert.equal(result.ok, true);
+  // Chỉ sau khi trang complete mới inject rồi reload.
+  assert.deepEqual(h.actions, [`inject:${tab.id}`, `reload:${tab.id}`]);
 });
 
 test('confirmation stores a display label separately from the verified id and duplicate ids reconnect in place', async () => {

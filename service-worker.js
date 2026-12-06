@@ -497,15 +497,38 @@ importScripts('insights.js');
     return pending;
   }
 
+  async function waitForTabComplete(tabId, timeoutMs = 20000) {
+    try {
+      const existing = await chrome.tabs.get(tabId);
+      if (existing.status === 'complete') return true;
+    } catch { return false; }
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (ok) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        chrome.tabs.onUpdated.removeListener(listener);
+        resolve(ok);
+      };
+      const listener = (id, changeInfo) => { if (id === tabId && changeInfo.status === 'complete') finish(true); };
+      const timer = setTimeout(() => finish(false), timeoutMs);
+      chrome.tabs.onUpdated.addListener(listener);
+    });
+  }
+
   async function addAccount() {
     if (captureBusy || confirmationBusy) fail('BUSY');
     const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
     pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null, autoConfirm: true };
     await store(() => chrome.storage.session.set({ [PENDING_KEY]: pending }));
-    // Auto-logout để user có thể đăng nhập tài khoản mới
+    // Chờ trang đăng nhập load xong, xoá token phiên cũ, rồi reload để SPA
+    // tải lại trạng thái không phiên và hiện form đăng nhập cho tài khoản mới.
+    await waitForTabComplete(tab.id);
     try {
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } });
-    } catch { /* Ignore injection errors; user can manually logout if needed */ }
+      await chrome.tabs.reload(tab.id);
+    } catch { /* Trang có thể chặn inject; user vẫn đăng nhập được và auto-detect bắt token. */ }
     await publish();
   }
 
