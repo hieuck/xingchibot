@@ -4,7 +4,7 @@ Tiện ích Chrome Manifest V3 để quản lý phiên XingchiAPI của nhiều 
 
 ## Cài đặt trong Chrome
 
-1. Giải nén `dist/XingchiBot-0.3.1.zip` vào thư mục riêng, hoặc mở thư mục gốc của dự án trong môi trường tin cậy.
+1. Giải nén `dist/XingchiBot-0.3.2.zip` vào thư mục riêng, hoặc mở thư mục gốc của dự án trong môi trường tin cậy.
 2. Mở `chrome://extensions`, bật **Developer mode**, chọn **Load unpacked** và chọn thư mục có `manifest.json`.
 3. Ghim biểu tượng XingchiBot để mở popup.
 4. Thêm tài khoản bằng **Thêm tài khoản**: đăng nhập tại trang Xingchi vừa mở, hoàn tất CAPTCHA, rồi **Xác minh đăng nhập**; hoặc mở **Thêm bằng access token**, dán access token phiên (không nhập mật khẩu) để xác minh ID từ server.
@@ -55,6 +55,6 @@ npm run check
 npm run package
 ```
 
-`npm test` chạy với ID và token tổng hợp, không gọi API production. `npm run package` trên Windows tạo `dist/XingchiBot-0.3.1.zip`, kiểm tra version khớp manifest/package, danh sách file và từng byte trong ZIP, rồi in SHA-256.
+`npm test` chạy với ID và token tổng hợp, không gọi API production. `npm run package` trên Windows tạo `dist/XingchiBot-0.3.2.zip`, kiểm tra version khớp manifest/package, danh sách file và từng byte trong ZIP, rồi in SHA-256.
 
 ZIP gồm các tệp runtime, dashboard, mô-đun nhật ký/cảnh báo, icon và README theo allowlist `tools/runtime-files.mjs`; không kèm dữ liệu tài khoản, test, nghiên cứu hoặc công cụ phát triển. Kết quả kiểm tra từng lớp được lưu trong `docs/QA.md`; hợp đồng 0.3.0 ở `docs/UPDATE-0.3.0.md`. Kiểm thử trình duyệt tổng hợp có thể chạy bằng `tools/browser-smoke.py` với Python Playwright và Chromium; nó dùng profile riêng, chặn hostname production và thay fetch của worker bằng fixture, không kiểm chứng API/tài khoản thật.

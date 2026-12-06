@@ -1,6 +1,6 @@
 {
   "name": "xingchibot",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "private": true,
   "description": "Chrome MV3 extension for XingchiAPI with durable multi-account automation, history and alerts",
   "scripts": {
