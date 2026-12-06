@@ -13,6 +13,16 @@
       /* Show account 1 collapsed to demonstrate the toggle */
       .account-card:nth-of-type(1) .account-details { display: none; }
       .account-card:nth-of-type(1) .account-toggle svg { transform: rotate(180deg); }
+
+      /* Account quick bar: balance visible when collapsed + switch control */
+      .account-quick { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+      .account-balance { display: none; margin-right: auto; }
+      .account-card.is-collapsed .account-balance { display: inline; }
+      .account-switch { margin-left: auto; min-height: 36px; padding: 6px 12px; font-size: 12px; }
+      .account-switch:disabled { opacity: 0.55; cursor: not-allowed; }
+      .account-card.is-active { border-color: var(--primary); box-shadow: 0 0 0 1px var(--primary); }
+      .section-heading-side { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; margin-left: auto; }
+      .section-heading-side .muted { margin: 0; }
     </style>
   </head>
   <body>
@@ -43,7 +53,10 @@
       <section aria-labelledby="accounts-title">
         <div class="section-heading">
           <h2 id="accounts-title" tabindex="-1">Tài khoản của bạn</h2>
-          <span id="enabled-count" class="muted">3 bật tự động</span>
+          <div class="section-heading-side">
+            <span id="active-account" class="muted">Đang dùng: Tài khoản chính</span>
+            <span id="enabled-count" class="muted">3 bật tự động</span>
+          </div>
         </div>
         <ul id="accounts" class="account-list" aria-label="Danh sách tài khoản">
           <!-- Account 1: collapsed (thu gọn) -->
@@ -61,6 +74,10 @@
                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5L6 8L10 11"/></svg>
                   </button>
                 </div>
+              </div>
+              <div class="account-quick">
+                <span class="account-balance hint">Số dư <strong class="balance">1,250₫</strong></span>
+                <button class="account-switch button" type="button" data-account="12345">Chuyển tài khoản</button>
               </div>
               <div class="checkin-line">
                 <span class="checkin-status">✓ Đã điểm danh hôm nay</span>
@@ -111,6 +128,10 @@
                   </button>
                 </div>
               </div>
+              <div class="account-quick">
+                <span class="account-balance hint">Số dư <strong class="balance">890₫</strong></span>
+                <button class="account-switch button" type="button" data-account="67890">Chuyển tài khoản</button>
+              </div>
               <div class="checkin-line">
                 <span class="checkin-status">✓ Đã điểm danh hôm nay</span>
                 <span class="updated-at hint">5 phút trước</span>
@@ -159,6 +180,10 @@
                     <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5L6 8L10 11"/></svg>
                   </button>
                 </div>
+              </div>
+              <div class="account-quick">
+                <span class="account-balance hint">Số dư <strong class="balance">2,100₫</strong></span>
+                <button class="account-switch button" type="button" data-account="11223">Chuyển tài khoản</button>
               </div>
               <div class="checkin-line">
                 <span class="checkin-status">Chưa điểm danh</span>
@@ -215,5 +240,57 @@
       <p>Đóng/mở Chrome hoặc tải lại tiện ích không làm mất tài khoản. Chỉ cần kết nối lại khi Xingchi thu hồi hoặc hết hạn phiên.</p>
       <p>Spin chỉ dùng vé sẵn có. Không mở hộp, mua vé, tiêu số dư, đổi mã hay thanh toán.</p>
     </footer>
+
+    <script>
+      (() => {
+        'use strict';
+
+        const activeEl = document.getElementById('active-account');
+        const feedback = document.getElementById('feedback');
+        const switchButtons = [...document.querySelectorAll('.account-switch')];
+        const cardForAccount = new Map();
+        let activeId = '12345';
+
+        switchButtons.forEach((btn) => {
+          const card = btn.closest('.account-card');
+          if (card) cardForAccount.set(btn.dataset.account, card);
+        });
+
+        function labelOf(card) {
+          const el = card && card.querySelector('.account-label');
+          return el ? el.textContent.trim() : '';
+        }
+
+        function render() {
+          switchButtons.forEach((btn) => {
+            const card = btn.closest('.account-card');
+            const isActive = btn.dataset.account === activeId;
+            if (card) card.classList.toggle('is-active', isActive);
+            btn.disabled = isActive;
+            btn.textContent = isActive ? 'Đang dùng' : 'Chuyển tài khoản';
+          });
+          if (activeEl) {
+            const activeCard = cardForAccount.get(activeId);
+            activeEl.textContent = activeCard ? `Đang dùng: ${labelOf(activeCard)}` : 'Đang dùng: —';
+          }
+        }
+
+        switchButtons.forEach((btn) => {
+          btn.addEventListener('click', () => {
+            activeId = btn.dataset.account;
+            render();
+            if (!feedback) return;
+            const card = btn.closest('.account-card');
+            const email = card && card.querySelector('.account-email');
+            feedback.textContent = email ? `Đang dùng tài khoản ${email.textContent.trim()}.` : 'Đã chuyển tài khoản.';
+            feedback.hidden = false;
+            clearTimeout(feedback._timer);
+            feedback._timer = setTimeout(() => { feedback.hidden = true; }, 4000);
+          });
+        });
+
+        render();
+      })();
+    </script>
   </body>
 </html>
