@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
+import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { test } from 'node:test';
 import { webcrypto } from 'node:crypto';
@@ -8,6 +9,8 @@ const workerPath = new URL('../service-worker.js', import.meta.url);
 const bridgePath = new URL('../site-bridge.js', import.meta.url);
 const clone = (value) => structuredClone(value);
 const tick = () => new Promise((resolve) => setImmediate(resolve));
+const tokenKey = (accountId) => `xingchi.token.${accountId}`;
+const withoutTokens = (data) => Object.fromEntries(Object.entries(data).filter(([key]) => !key.startsWith('xingchi.token.')));
 const deferred = () => {
   let resolve;
   const promise = new Promise((done) => { resolve = done; });
@@ -36,15 +39,18 @@ function storageArea(initial = {}) {
   };
 }
 
-async function harness({ local = {}, session = {}, route, timeoutRequests = false } = {}) {
-  let now = Date.parse('2026-11-27T09:00:00Z');
+async function harness({ local = {}, session = {}, alarms: initialAlarms = [], route, timeoutRequests = false, localAccessLevel = true, sessionAccessLevel = true, notificationsGranted = false, initialTime = '2026-11-27T09:00:00Z' } = {}) {
+  let now = Date.parse(initialTime);
   let nextTab = 10;
   const requests = [];
   const broadcasts = [];
+  const notices = [];
+  const badges = [];
   const tabs = new Map();
-  const alarms = new Map();
+  const alarms = new Map(initialAlarms.map((alarm) => [alarm.name, clone(alarm)]));
   const profiles = new Map();
   const claimed = new Map();
+  const lottery = new Map();
   const extensionURL = 'chrome-extension://synthetic-extension/';
   const chrome = {
     runtime: {
@@ -53,9 +59,17 @@ async function harness({ local = {}, session = {}, route, timeoutRequests = fals
       onMessage: event(), onInstalled: event(), onStartup: event(),
       async sendMessage(message) { broadcasts.push(clone(message)); },
     },
-    storage: { local: storageArea(local), session: storageArea(session) },
+    storage: { local: storageArea(local), session: storageArea(session), onChanged: event() },
+    action: { async setBadgeText(value) { badges.push(clone(value)); }, async setBadgeBackgroundColor() {} },
+    permissions: { granted: notificationsGranted, async contains() { return this.granted; } },
+    notifications: {
+      onClicked: event(),
+      async create(id, options) { notices.push({ id, ...clone(options) }); return id; },
+      async clear() {},
+    },
+    webRequest: { onCompleted: event() },
     tabs: {
-      onRemoved: event(),
+      onRemoved: event(), onUpdated: event(),
       async create(options) {
         const tab = { id: nextTab++, url: options.url, token: null };
         tabs.set(tab.id, tab);
@@ -76,6 +90,8 @@ async function harness({ local = {}, session = {}, route, timeoutRequests = fals
       async clear(name) { return alarms.delete(name); },
     },
   };
+  if (!localAccessLevel) delete chrome.storage.local.setAccessLevel;
+  if (!sessionAccessLevel) delete chrome.storage.session.setAccessLevel;
   const fetchMock = async (url, options = {}) => {
     const parsed = new URL(url);
     assert.equal(parsed.origin, 'https://xingchiapi.com', 'Management calls must never target the inference gateway');
@@ -87,7 +103,7 @@ async function harness({ local = {}, session = {}, route, timeoutRequests = fals
     parsed.searchParams.delete('timezone');
     const record = { path: parsed.pathname.replace('/api/v1', '') + parsed.search, method: options.method || 'GET', token, at: now, timezone, headers: options.headers };
     requests.push(record);
-    const overridden = await route?.(record, { profiles, claimed, options });
+    const overridden = await route?.(record, { profiles, claimed, lottery, options });
     if (overridden) return overridden;
     if (!profiles.has(token)) return response(null, 401);
     if (record.path === '/user/profile') return response(profiles.get(token));
@@ -98,7 +114,16 @@ async function harness({ local = {}, session = {}, route, timeoutRequests = fals
     if (record.path === '/usage/stats?period=today') return response({ total_requests: 4, total_tokens: 90, total_cost: 0.2, actual_cost: 0.1 });
     if (record.path === '/user/dedicated-balance') return response({ enabled: true, balance: 8, week_end: '2026-11-29T16:00:00Z', spend_groups: ['Synthetic group'], groups: [{ group_id: 5, group_name: 'Synthetic group', per: 15000, amount: 5000, next_at: 14300, spent: 700, granted: 5000, access_token: 'nested-secret' }] });
     if (record.path === '/user/welfare') return response({ rebate: { enabled: true, spent: 700, rebated: 300, next_spend: 1200, next_rebate: 600, tiers: [{ spend: 600, rebate: 300 }], token: 'nested-secret' } });
-    if (record.path === '/lottery') return response({ enabled: true, available_tickets: 2, available_blind_boxes: 1, daily_limit: 10, draws_today: 3, remaining_today: 7, consume_per_ticket: 100, consumed_toward_next: 40, password: 'never-public' });
+    if (record.path === '/lottery' || record.path === '/lottery/draw') {
+      const status = lottery.get(token) || { enabled: true, available_tickets: 2, available_blind_boxes: 1, daily_limit: 10, draws_today: 3, remaining_today: 7, consume_per_ticket: 100, consumed_toward_next: 40, password: 'never-public' };
+      lottery.set(token, status);
+      if (record.path === '/lottery/draw' && record.method === 'POST') {
+        assert.ok(status.available_tickets > 0 && status.remaining_today > 0);
+        status.available_tickets--; status.draws_today++; status.remaining_today--;
+        return response({ id: status.draws_today, reward_type: 'balance', reward_value: 100 });
+      }
+      return response(status);
+    }
     return response({ enabled: true, available: 1, password: 'never-public', nested: { token: 'never-public' } });
   };
   class Clock extends Date {
@@ -108,6 +133,10 @@ async function harness({ local = {}, session = {}, route, timeoutRequests = fals
   const logs = [];
   const context = vm.createContext({
     chrome, fetch: fetchMock, URL, AbortController, crypto: webcrypto, Date: Clock,
+    importScripts(path) {
+      assert.equal(path, 'insights.js');
+      vm.runInContext(readFileSync(new URL('../insights.js', import.meta.url), 'utf8'), context, { filename: path });
+    },
     console: { log: (...args) => logs.push(args), warn: (...args) => logs.push(args), error: (...args) => logs.push(args) },
     setTimeout(callback, milliseconds) {
       // Short spacing is virtual; request deadlines do not fire during fake network calls.
@@ -153,14 +182,16 @@ async function harness({ local = {}, session = {}, route, timeoutRequests = fals
     }
     assert.fail('Queue failed to become idle within the bounded test turns');
   }
-  return { chrome, requests, broadcasts, tabs, alarms, profiles, claimed, logs, send, state, add, enable, idle };
+  async function emit(source, ...args) { for (const listener of source.listeners) listener(...args); await tick(); return idle(); }
+  return { chrome, requests, broadcasts, notices, badges, tabs, alarms, profiles, claimed, lottery, logs, send, state, add, enable, idle, emit,
+    setTime: (iso) => { now = Date.parse(iso); }, advance: (milliseconds) => { now += milliseconds; } };
 }
 
 function response(data, status = 200) {
   return { ok: status >= 200 && status < 300, status, async json() { return { code: status === 200 ? 0 : status, data }; } };
 }
 
-test('account capture verifies identity, defaults to opt-out and confines credentials to trusted session storage', async () => {
+test('account capture verifies identity, defaults to opt-out and confines credentials to the extension token store', async () => {
   const h = await harness();
   const account = await h.add(101);
   const state = await h.state();
@@ -170,10 +201,29 @@ test('account capture verifies identity, defaults to opt-out and confines creden
   assert.equal(h.requests.filter((request) => request.path === '/user/profile').length, 2);
   assert.equal(h.alarms.size, 0);
   assert.ok(h.chrome.storage.session.levels.some((level) => level.accessLevel === 'TRUSTED_CONTEXTS'));
-  assert.ok(JSON.stringify(h.chrome.storage.session.data).includes(account.token));
-  assert.ok(!JSON.stringify([state, h.broadcasts, h.chrome.storage.local.data, h.chrome.storage.local.writes, h.logs]).includes(account.token));
-  assert.ok(!JSON.stringify(h.chrome.storage.local.data).includes('dashboard'));
+  assert.equal(h.chrome.storage.local.data[tokenKey('101')], account.token);
+  assert.ok(!JSON.stringify([state, h.broadcasts, withoutTokens(h.chrome.storage.local.data), h.chrome.storage.local.writes.map(withoutTokens), h.logs]).includes(account.token));
+  assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes(account.token));
+  assert.ok(!JSON.stringify(withoutTokens(h.chrome.storage.local.data)).includes('dashboard'));
   assert.ok(h.broadcasts.some((message) => message.type === 'state:changed'));
+});
+
+test('account setup works when the browser has no local storage access-level API', async () => {
+  const h = await harness({ localAccessLevel: false });
+  const account = await h.add(107);
+  assert.equal((await h.state()).accounts[0].status, 'ready');
+  assert.deepEqual(h.chrome.storage.session.levels, [{ accessLevel: 'TRUSTED_CONTEXTS' }]);
+  assert.equal(h.chrome.storage.local.data[tokenKey('107')], account.token);
+  assert.ok(!JSON.stringify(withoutTokens(h.chrome.storage.local.data)).includes(account.token));
+});
+
+test('missing session storage protection prevents account setup', async () => {
+  const h = await harness({ sessionAccessLevel: false });
+  const result = await h.send({ type: 'account:add' });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'STORAGE_UNAVAILABLE');
+  assert.equal(h.tabs.size, 0);
+  assert.equal(h.requests.length, 0);
 });
 
 test('confirmation stores a display label separately from the verified id and duplicate ids reconnect in place', async () => {
@@ -189,10 +239,11 @@ test('confirmation stores a display label separately from the verified id and du
   assert.equal(result.state.accounts[0].label, 'Work account');
   assert.equal(result.state.accounts[0].identity.id, '102');
   assert.equal(result.state.accounts[0].enabled, false);
-  assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes('synthetic-token-102'));
+  assert.equal(h.chrome.storage.local.data[tokenKey('102')], 'synthetic-reauth-102');
+  assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes('synthetic-reauth-102'));
 });
 
-test('labels are limited to 80 characters and restored independently of the verified account id', async () => {
+test('labels are limited to 80 characters and restored independently of the verified account id, and a browser restart keeps the session', async () => {
   const h = await harness();
   const account = await h.add(103, 'synthetic-token-103', '  ' + 'N'.repeat(100) + '  ');
   const saved = h.chrome.storage.local.data['xingchi.accounts.v1'][0];
@@ -206,11 +257,37 @@ test('labels are limited to 80 characters and restored independently of the veri
   assert.equal(state.accounts[0].identity.id, '103');
   assert.equal(state.accounts[0].status, 'ready');
   assert.equal(resumed.requests.length, 0);
+  // The session area is cleared by the browser, so the token must now live in extension storage.
   const restarted = await harness({ local: h.chrome.storage.local.data });
   const restartedState = await restarted.state();
   assert.equal(restartedState.accounts[0].label, 'N'.repeat(80));
-  assert.equal(restartedState.accounts[0].status, 'needs-login');
+  assert.equal(restartedState.accounts[0].status, 'ready');
+  assert.equal(restarted.requests.length, 0);
+  assert.equal(restarted.chrome.storage.local.data[tokenKey('103')], account.token);
   assert.ok(!JSON.stringify([saved, state, restartedState]).includes(account.token));
+  assert.ok(!JSON.stringify(restarted.chrome.storage.session.data).includes(account.token));
+});
+
+test('worker recovery migrates a verified token from the session area once and prefers the durable copy', async () => {
+  const h = await harness();
+  const account = await h.add(1101);
+  const metadata = h.chrome.storage.local.data['xingchi.accounts.v1'];
+  // Previous build: account metadata plus a session-scoped token, no durable token.
+  const previousSession = { ...h.chrome.storage.session.data, [tokenKey('1101')]: account.token };
+  const migrated = await harness({ local: { 'xingchi.accounts.v1': metadata }, session: previousSession });
+  const state = await migrated.state();
+  assert.equal(state.accounts[0].status, 'ready');
+  assert.equal(migrated.requests.length, 0);
+  assert.equal(migrated.chrome.storage.local.data[tokenKey('1101')], account.token);
+  assert.ok(!JSON.stringify(migrated.chrome.storage.session.data).includes(account.token));
+
+  // A newer durable copy must not be overwritten by a stale session token.
+  const stale = 'synthetic-stale-session-token';
+  migrated.chrome.storage.session.data[tokenKey('1101')] = stale;
+  const again = await harness({ local: migrated.chrome.storage.local.data, session: migrated.chrome.storage.session.data });
+  assert.equal((await again.state()).accounts[0].status, 'ready');
+  assert.equal(again.chrome.storage.local.data[tokenKey('1101')], account.token);
+  assert.ok(!JSON.stringify(again.chrome.storage.session.data).includes(stale));
 });
 
 test('duplicate display labels never merge accounts or select credentials', async () => {
@@ -242,7 +319,8 @@ test('confirmation rejects a non-text label and redacts credentials from a valid
   const confirmed = await h.send({ type: 'account:confirm', accountId: '106', label: 'Note: ' + tab.token });
   assert.equal(confirmed.ok, true);
   assert.equal(confirmed.state.accounts[0].label, 'Note: [ẩn]');
-  assert.ok(!JSON.stringify([confirmed, h.broadcasts, h.chrome.storage.local.data]).includes(tab.token));
+  assert.equal(h.chrome.storage.local.data[tokenKey('106')], tab.token);
+  assert.ok(!JSON.stringify([confirmed, h.broadcasts, withoutTokens(h.chrome.storage.local.data)]).includes(tab.token));
 });
 
 test('capture is restricted to the pending login tab and confirmation rechecks the bound profile id', async () => {
@@ -313,6 +391,7 @@ test('401 expires only the affected account, clears its token and lets the next 
   const state = await h.idle();
   assert.equal(state.accounts.find((account) => account.accountId === first.id).status, 'expired');
   assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes(first.token));
+  assert.ok(!JSON.stringify(h.chrome.storage.local.data).includes(first.token));
   assert.deepEqual(h.requests.filter((request) => request.method === 'POST').map((request) => request.token), [second.token]);
 });
 
@@ -389,8 +468,9 @@ test('dashboard refresh only reads the allowed endpoints and public state omits 
   assert.deepEqual(state.accounts[0].dashboard.welfare.rebate, {
     enabled: true, spent: 700, rebated: 300, next_spend: 1200, next_rebate: 600, tiers: [{ spend: 600, rebate: 300 }],
   });
-  const publicData = JSON.stringify([state, h.broadcasts, h.chrome.storage.local.data, h.chrome.storage.local.writes, h.logs]);
+  const publicData = JSON.stringify([state, h.broadcasts, withoutTokens(h.chrome.storage.local.data), h.chrome.storage.local.writes.map(withoutTokens), h.logs]);
   for (const secret of [account.token, 'server-echo-secret', 'nested-secret', 'never-public']) assert.ok(!publicData.includes(secret));
+  assert.equal(h.chrome.storage.local.data[tokenKey(account.id)], account.token, 'The credential stays in its own dedicated key');
 });
 
 test('management requests mark user UI and use the browser timezone for today usage like the live client', async () => {
@@ -630,6 +710,7 @@ test('removing an account while its status GET is in flight clears its session a
   assert.equal((await h.state()).accounts.length, 0);
   assert.equal(h.requests.filter((request) => request.method === 'POST').length, 0);
   assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes('synthetic-token-1214'));
+  assert.ok(!JSON.stringify(h.chrome.storage.local.data).includes('synthetic-token-1214'));
 });
 
 test('removal during reconnection cannot resurrect an account or leave a late token write behind', async () => {
@@ -641,8 +722,8 @@ test('removal during reconnection cannot resurrect an account or leave a late to
   h.profiles.set(tab.token, { id: 1215, username: 'Synthetic reconnect' });
   await h.send({ type: 'account:capture' });
   const writing = deferred(); const gate = deferred();
-  const originalSet = h.chrome.storage.session.set;
-  h.chrome.storage.session.set = async (values) => {
+  const originalSet = h.chrome.storage.local.set;
+  h.chrome.storage.local.set = async (values) => {
     if (Object.values(values).includes(tab.token)) { writing.resolve(); await gate.promise; }
     return originalSet(values);
   };
@@ -652,6 +733,7 @@ test('removal during reconnection cannot resurrect an account or leave a late to
   await tick(); gate.resolve();
   await Promise.all([reconnecting, removed]);
   assert.equal((await h.state()).accounts.length, 0);
+  assert.ok(!JSON.stringify(h.chrome.storage.local.data).includes(tab.token));
   assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes(tab.token));
 });
 
@@ -664,24 +746,476 @@ test('a failed manual refresh reports failure to the popup instead of a success 
   assert.equal(result.error.code, 'LOGIN_EXPIRED');
 });
 
-test('hourly alarms require per-account opt-in and browser restart never recovers tokens from local metadata', async () => {
+test('daily alarms require per-account opt-in and a browser restart restores the saved session', async () => {
   const h = await harness();
   await h.add(1001); await h.add(1002); await h.enable('1002');
   assert.equal(h.alarms.size, 1);
   const alarm = [...h.alarms.values()][0];
-  assert.equal(alarm.periodInMinutes, 60);
+  assert.equal(alarm.name, 'xingchi.reset');
+  assert.equal(alarm.when, Date.parse('2026-11-27T16:00:30Z'));
+  assert.equal(alarm.periodInMinutes, undefined, 'Reset alarms are one-shot calendar deadlines');
   h.requests.length = 0;
   h.chrome.alarms.onAlarm.listeners[0](alarm);
   await h.idle();
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 1);
   assert.ok(h.requests.every((request) => request.token === 'synthetic-token-1002'));
+  h.chrome.alarms.onAlarm.listeners[0](alarm);
+  await h.idle();
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 1, 'An already claimed day must not be claimed again');
   const restarted = await harness({ local: h.chrome.storage.local.data });
+  restarted.profiles.set('synthetic-token-1002', { id: 1002, username: 'Synthetic 1002' });
   const state = await restarted.state();
   assert.equal(state.accounts.length, 2);
-  assert.ok(state.accounts.every((account) => account.status === 'needs-login'));
+  assert.ok(state.accounts.every((account) => account.status === 'ready'));
+  assert.equal(restarted.requests.length, 0, 'A restart must not replay queued work by itself');
   await restarted.send({ type: 'queue:start' }); await restarted.idle();
-  assert.equal(restarted.requests.length, 0);
+  assert.ok(restarted.requests.some((request) => request.token === 'synthetic-token-1002' && request.path === '/user/checkin'));
   await h.send({ type: 'account:toggle', accountId: '1002', enabled: false });
   assert.equal(h.alarms.size, 0);
+});
+
+test('worker recovery replaces the legacy hourly alarm and ignores its late events', async () => {
+  const original = await harness();
+  await original.add(1003); await original.enable('1003');
+  const legacyAlarm = { name: 'xingchi.hourly-checkin', periodInMinutes: 60 };
+  const h = await harness({
+    local: original.chrome.storage.local.data,
+    session: original.chrome.storage.session.data,
+    alarms: [legacyAlarm],
+  });
+  await h.state();
+  assert.deepEqual([...h.alarms.values()], [{ name: 'xingchi.reset', when: Date.parse('2026-11-27T16:00:30Z') }]);
+  h.profiles.set('synthetic-token-1003', { id: 1003 });
+  h.chrome.alarms.onAlarm.listeners[0](legacyAlarm);
+  await h.idle();
+  assert.equal(h.requests.length, 0);
+});
+
+test('an obsolete hourly alarm is removed when no account has opted in', async () => {
+  const h = await harness({ alarms: [{ name: 'xingchi.hourly-checkin', periodInMinutes: 60 }] });
+  await h.state();
+  assert.equal(h.alarms.size, 0);
+});
+
+test('worker recovery migrates the relative daily timer to the next calendar reset', async () => {
+  const original = await harness();
+  await original.add(1004); await original.enable('1004');
+  const dailyAlarm = { name: 'xingchi.daily-checkin', periodInMinutes: 1440, scheduledTime: 1795856400000 };
+  const h = await harness({ local: original.chrome.storage.local.data, session: original.chrome.storage.session.data, alarms: [dailyAlarm] });
+  await h.state();
+  assert.deepEqual([...h.alarms.values()], [{ name: 'xingchi.reset', when: Date.parse('2026-11-27T16:00:30Z') }]);
+  assert.equal(h.requests.length, 0, 'A worker wake alone must not replay a mutation');
+});
+
+test('midnight is scheduled in the selected source timezone rather than 24 hours from enable', async () => {
+  const h = await harness(); await h.add(1301);
+  h.setTime('2026-11-27T16:55:00Z');
+  const settings = await h.send({ type: 'account:automation', accountId: '1301', resetTimezone: 'Asia/Ho_Chi_Minh' });
+  assert.equal(settings.ok, true);
+  await h.enable('1301');
+  assert.equal([...h.alarms.values()][0].when, Date.parse('2026-11-27T17:00:30Z'));
+  await h.send({ type: 'automation:wake', accountId: '1301' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.method === 'POST').length, 1);
+  h.setTime('2026-11-27T17:00:31Z'); h.claimed.set('synthetic-token-1301', false);
+  await h.emit(h.chrome.alarms.onAlarm, { name: 'xingchi.reset' });
+  assert.equal(h.requests.filter((r) => r.method === 'POST').length, 2, 'A new source day can claim again after five minutes');
+  assert.equal([...h.alarms.values()][0].when, Date.parse('2026-11-28T17:00:30Z'));
+});
+
+test('an explicit checkin reset timestamp overrides the timezone fallback and startup catches up', async () => {
+  let claimed = true;
+  const h = await harness({ route: (r) => r.path === '/user/checkin' ? response({ enabled: true, claimed_today: r.method === 'POST' ? (claimed = true) : claimed, next_reset_at: '2026-11-27T10:00:00Z' }) : undefined });
+  await h.add(1302); await h.enable('1302');
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal([...h.alarms.values()][0].when, Date.parse('2026-11-27T10:00:30Z'));
+  h.setTime('2026-11-27T12:00:00Z'); claimed = false;
+  await h.emit(h.chrome.runtime.onStartup);
+  assert.equal(h.requests.filter((r) => r.method === 'POST').length, 1);
+});
+
+test('automation options validate input, persist by account and default spins to disabled', async () => {
+  const h = await harness(); await h.add(1303);
+  assert.equal((await h.state()).accounts[0].spinEnabled, false);
+  for (const fields of [{ spinEnabled: 'true' }, { resetTimezone: 'Unknown/Zone' }, {}]) {
+    assert.equal((await h.send({ type: 'account:automation', accountId: '1303', ...fields })).ok, false);
+  }
+  assert.equal((await h.send({ type: 'account:automation', accountId: '1303', spinEnabled: true, resetTimezone: 'UTC' })).ok, true);
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const account = (await restored.state()).accounts[0];
+  assert.equal(account.spinEnabled, true); assert.equal(account.resetTimezone, 'UTC');
+});
+
+test('event automation consumes only existing tickets and respects its independent spin opt-in', async () => {
+  const h = await harness(); await h.add(1304); await h.add(1305);
+  await h.send({ type: 'account:automation', accountId: '1304', spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); const state = await h.idle();
+  assert.deepEqual(h.requests.filter((r) => r.method === 'POST').map((r) => [r.path, r.token]), [
+    ['/lottery/draw', 'synthetic-token-1304'], ['/lottery/draw', 'synthetic-token-1304'],
+  ]);
+  assert.ok(!h.requests.some((r) => r.path === '/user/checkin'));
+  assert.equal(state.accounts[0].lastSpinResult.count, 2);
+  assert.equal(state.accounts[0].dashboard.lottery.available_tickets, 0);
+  assert.equal(state.accounts[0].spinPending, false);
+  assert.ok(!JSON.stringify(withoutTokens(h.chrome.storage.local.data)).includes('synthetic-token'));
+});
+
+for (const [name, status] of [
+  ['no tickets', { enabled: true, available_tickets: 0, remaining_today: 7, draws_today: 3 }],
+  ['daily limit', { enabled: true, available_tickets: 2, daily_limit: 10, remaining_today: 0, draws_today: 10 }],
+  ['disabled station', { enabled: false, available_tickets: 2, remaining_today: 7, draws_today: 3 }],
+  ['unknown eligibility', { enabled: true, available_tickets: 2 }],
+]) test(`automatic spins never POST with ${name}`, async () => {
+  const h = await harness({ route: (r) => r.path === '/lottery' ? response(status) : undefined });
+  await h.add(1306); assert.equal((await h.send({ type: 'account:automation', accountId: '1306', spinEnabled: true })).ok, true);
+  assert.equal((await h.send({ type: 'automation:wake' })).ok, true); await h.idle();
+  assert.equal(h.requests.filter((r) => r.method === 'POST').length, 0);
+});
+
+test('completed source requests trigger automation while extension and untrusted requests cannot', async () => {
+  const h = await harness(); await h.add(1307);
+  await h.send({ type: 'account:automation', accountId: '1307', spinEnabled: true }); h.requests.length = 0;
+  const details = { url: 'https://xingchiapi.com/api/v1/lottery', tabId: 8, initiator: 'https://xingchiapi.com', statusCode: 200 };
+  for (const override of [{ tabId: -1 }, { initiator: 'chrome-extension://synthetic-extension' }, { initiator: 'https://attacker.invalid' }, { statusCode: 500 }, { url: 'https://xingchiapi.com/api/v1/keys' }]) {
+    await h.emit(h.chrome.webRequest.onCompleted, { ...details, ...override });
+  }
+  assert.equal(h.requests.length, 0);
+  await h.emit(h.chrome.webRequest.onCompleted, details);
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 2);
+  const count = h.requests.length;
+  await h.emit(h.chrome.webRequest.onCompleted, details);
+  assert.equal(h.requests.length, count, 'Repeated source events are coalesced within the cooldown');
+});
+
+test('a metadata change or source navigation wakes automation without a repeating poll', async () => {
+  const h = await harness(); await h.add(1308); await h.enable('1308'); h.requests.length = 0;
+  await h.emit(h.chrome.storage.onChanged, { 'xingchi.accounts.v1': { newValue: h.chrome.storage.local.data['xingchi.accounts.v1'] } }, 'local');
+  assert.equal(h.requests.filter((r) => r.method === 'POST').length, 1);
+  h.advance(31000); h.requests.length = 0;
+  await h.emit(h.chrome.tabs.onUpdated, 10, { status: 'complete' }, { url: 'https://xingchiapi.com/dashboard' });
+  assert.equal(h.requests.filter((r) => r.path === '/user/checkin').length, 0, 'A confirmed daily claim is cached until reset');
+  assert.ok([...h.alarms.values()].every((alarm) => !alarm.periodInMinutes));
+});
+
+test('simultaneous automation events do not overlap spin POSTs', async () => {
+  const gate = deferred(); let hold = true;
+  const h = await harness({ route: async (r) => { if (hold && r.path === '/lottery') await gate.promise; } });
+  await h.add(1309); await h.send({ type: 'account:automation', accountId: '1309', spinEnabled: true });
+  await Promise.all([h.send({ type: 'automation:wake' }), h.send({ type: 'automation:wake' }), h.send({ type: 'queue:start' })]);
+  hold = false; gate.resolve(); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 2);
+});
+
+test('uncertain draws persist an intent across worker recovery and require proof or explicit resume', async () => {
+  const h = await harness({ route: (r) => { if (r.path === '/lottery/draw') throw new Error('Synthetic response lost'); } });
+  await h.add(1310); await h.send({ type: 'account:automation', accountId: '1310', spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); let state = await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+  assert.equal(state.accounts[0].spinPending, true);
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  restored.profiles.set('synthetic-token-1310', { id: 1310 });
+  await restored.send({ type: 'automation:wake' }); state = await restored.idle();
+  assert.equal(restored.requests.filter((r) => r.method === 'POST').length, 0);
+  assert.equal(state.accounts[0].lastSpinResult.kind, 'uncertain');
+  assert.equal((await restored.send({ type: 'spin:resume', accountId: '1310' })).ok, true); await restored.idle();
+  assert.equal(restored.requests.filter((r) => r.path === '/lottery/draw').length, 2);
+});
+
+test('stop before a spin POST prevents ticket consumption', async () => {
+  const gate = deferred(); const entered = deferred();
+  const h = await harness({ route: async (r) => { if (r.path === '/lottery') { entered.resolve(); await gate.promise; } } });
+  await h.add(1311); assert.equal((await h.send({ type: 'account:automation', accountId: '1311', spinEnabled: true })).ok, true);
+  assert.equal((await h.send({ type: 'automation:wake' })).ok, true); await entered.promise;
+  await h.send({ type: 'queue:stop' }); gate.resolve(); await h.idle();
+  assert.equal(h.requests.filter((r) => r.method === 'POST').length, 0);
+});
+
+test('automation keeps a future reset alarm armed while a queue job is in flight', async () => {
+  const entered = deferred(); const gate = deferred();
+  const h = await harness({ route: async (r) => {
+    if (r.path === '/user/checkin' && r.method === 'GET') { entered.resolve(); await gate.promise; }
+  } });
+  await h.add(1432); await h.enable('1432'); h.requests.length = 0;
+  await h.send({ type: 'automation:wake' }); await entered.promise;
+  const during = [...h.alarms.values()].find((alarm) => alarm.name === 'xingchi.reset');
+  assert.ok(during && during.when > Date.parse('2026-11-27T09:00:00Z'), 'Keep a future recovery alarm during work');
+  gate.resolve(); await h.idle();
+});
+
+test('spin intent only persists a validated reset timestamp and never stores a token-like value', async () => {
+  const h = await harness({ route: (r) => r.path === '/lottery' ? response({
+    enabled: true, available_tickets: 1, daily_limit: 2, draws_today: 0, reset_at: 'synthetic-reset-token-1433',
+  }) : undefined });
+  await h.add(1433); await h.send({ type: 'account:automation', accountId: '1433', spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  const metadata = JSON.stringify(h.chrome.storage.local.data);
+  assert.ok(!metadata.includes('synthetic-reset-token-1433'));
+  assert.ok(!metadata.includes('reset_at'));
+});
+
+test('spin intent rejects parseable non-ISO reset timestamps before durable storage', async () => {
+  const untrustedReset = 'Nov 30, 2026 00:00:00 +08:00';
+  const h = await harness({ route: (r) => {
+    if (r.path === '/lottery' && r.method === 'GET') return response({
+      enabled: true, available_tickets: 1, daily_limit: 2, draws_today: 0, reset_at: untrustedReset,
+    });
+    if (r.path === '/lottery/draw') throw new Error('Synthetic response lost');
+  } });
+  await h.add(1434); await h.send({ type: 'account:automation', accountId: '1434', spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+  assert.equal((await h.state()).accounts[0].spinPending, true);
+  assert.ok(!JSON.stringify(h.chrome.storage.local.data).includes(untrustedReset));
+});
+
+test('worker recovery sanitizes token-like resetAt from persisted spin intents', async () => {
+  const h = await harness(); await h.add(1435);
+  const local = clone(h.chrome.storage.local.data);
+  const entry = local['xingchi.accounts.v1'].find((account) => account.accountId === '1435');
+  entry.spinPending = { tickets: 1, draws: 0, used: 0, resetAt: 'synthetic-token-restored-reset', at: Date.parse('2026-11-27T09:00:00Z') };
+  const restored = await harness({ local, session: h.chrome.storage.session.data });
+  assert.equal((await restored.send({ type: 'account:automation', accountId: '1435', spinEnabled: true })).ok, true);
+  assert.ok(!JSON.stringify(restored.chrome.storage.local.data).includes('synthetic-token-restored-reset'));
+  assert.equal((await restored.state()).accounts[0].spinPending, true);
+});
+
+test('site capture cannot clear or replace a manual-token confirmation candidate', async () => {
+  const h = await harness(); const token = 'synthetic-manual-capture';
+  h.profiles.set(token, { id: 1430 });
+  assert.equal((await h.send({ type: 'account:manual', token })).ok, true);
+  const capture = await h.send({ type: 'account:capture' });
+  assert.equal(capture.ok, false);
+  assert.equal(capture.error.code, 'NO_PENDING_TAB');
+  assert.equal(capture.state.pending.accountId, '1430');
+  assert.equal((await h.send({ type: 'account:confirm', accountId: '1430' })).ok, true);
+});
+
+test('a zero daily limit is unlimited and does not trust remaining_today as a hard cap', async () => {
+  let status = { enabled: true, available_tickets: 2, daily_limit: 0, draws_today: 31, remaining_today: 0, used_tickets: 8, reset_at: '2026-11-30T16:00:00Z' };
+  const h = await harness({ route: (r) => {
+    if (r.path === '/lottery' && r.method === 'GET') return response(status);
+    if (r.path === '/lottery/draw') {
+      status = { ...status, available_tickets: status.available_tickets - 1, draws_today: status.draws_today + 1, used_tickets: status.used_tickets + 1 };
+      return response({ prize_index: 0 });
+    }
+  } });
+  await h.add(1431); await h.send({ type: 'account:automation', accountId: '1431', spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); const state = await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 2);
+  assert.equal(state.accounts[0].lastSpinResult.count, 2);
+  assert.equal(state.accounts[0].spinPending, false);
+});
+
+test('manual token import verifies the server identity and still requires explicit confirmation', async () => {
+  const h = await harness();
+  const token = 'synthetic-manual-secret';
+  h.profiles.set(token, { id: 1401, username: 'Manual ' + token, email: 'manual@example.invalid' });
+  const candidate = await h.send({ type: 'account:manual', token });
+  assert.equal(candidate.ok, true);
+  assert.equal(candidate.state.accounts.length, 0);
+  assert.equal(candidate.state.pending.accountId, '1401');
+  assert.equal(candidate.state.pending.tabId, null);
+  assert.equal(h.tabs.size, 0);
+  assert.equal((await h.send({ type: 'account:confirm', accountId: '1402', label: 'Wrong ID' })).ok, false);
+  const result = await h.send({ type: 'account:confirm', accountId: '1401', label: 'Manual account' });
+  assert.equal(result.ok, true);
+  assert.equal(result.state.accounts[0].enabled, false);
+  assert.equal(result.state.accounts[0].spinEnabled, false);
+  assert.equal(result.state.accounts[0].resetTimezone, 'Asia/Shanghai');
+  assert.equal(h.requests.filter((r) => r.path === '/user/profile').length, 2);
+  assert.ok(!JSON.stringify([candidate, result, h.broadcasts, withoutTokens(h.chrome.storage.local.data), h.logs]).includes(token));
+  assert.equal(h.chrome.storage.local.data[tokenKey('1401')], token);
+  assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes(token));
+});
+
+test('invalid manual tokens and website senders never create accounts or send profile requests', async () => {
+  const h = await harness();
+  for (const token of ['', null, 'bad token', 'x'.repeat(16385)]) {
+    assert.equal((await h.send({ type: 'account:manual', token })).ok, false);
+  }
+  assert.equal((await h.send({ type: 'account:manual', token: 'synthetic-secret' }, {
+    id: h.chrome.runtime.id, tab: { id: 1 }, url: 'https://xingchiapi.com/dashboard',
+  })).ok, false);
+  assert.equal(h.requests.length, 0);
+  assert.equal((await h.state()).pending, null);
+});
+
+test('a failed manual import invalidates an old candidate rather than confirming the previous token', async () => {
+  const h = await harness();
+  h.profiles.set('synthetic-manual-1402', { id: 1402 });
+  assert.equal((await h.send({ type: 'account:manual', token: 'synthetic-manual-1402' })).ok, true);
+  assert.equal((await h.send({ type: 'account:manual', token: 'synthetic-expired-token' })).ok, false);
+  assert.equal((await h.state()).pending, null);
+  assert.equal((await h.send({ type: 'account:confirm', accountId: '1402' })).ok, false);
+  assert.ok(!JSON.stringify(h.chrome.storage.local.data).includes('synthetic-manual-1402'));
+  assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes('synthetic-manual-1402'));
+});
+
+test('reconnecting a manually imported ID preserves both toggles and the unresolved spin intent', async () => {
+  const h = await harness({ route: (r) => { if (r.path === '/lottery/draw') throw new Error('Lost reply'); } });
+  await h.add(1403); await h.enable('1403');
+  await h.send({ type: 'account:automation', accountId: '1403', spinEnabled: true, resetTimezone: 'UTC' });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal((await h.state()).accounts[0].spinPending, true);
+  h.profiles.set('synthetic-reconnected-1403', { id: 1403 });
+  assert.equal((await h.send({ type: 'account:manual', token: 'synthetic-reconnected-1403' })).ok, true);
+  assert.equal((await h.send({ type: 'account:confirm', accountId: '1403' })).ok, true);
+  const account = (await h.state()).accounts[0];
+  assert.equal(account.enabled, true); assert.equal(account.spinEnabled, true);
+  assert.equal(account.resetTimezone, 'UTC'); assert.equal(account.spinPending, true);
+});
+
+test('queue rotates from claimed and ticketless accounts to the next account with work', async () => {
+  const h = await harness();
+  for (const id of [1410, 1411, 1412]) {
+    await h.add(id); await h.enable(String(id));
+    await h.send({ type: 'account:automation', accountId: String(id), spinEnabled: true });
+  }
+  h.claimed.set('synthetic-token-1410', true);
+  h.lottery.set('synthetic-token-1410', { enabled: true, available_tickets: 0, draws_today: 0, remaining_today: 10 });
+  h.profiles.delete('synthetic-token-1411'); h.requests.length = 0;
+  await h.send({ type: 'queue:start' }); const state = await h.idle();
+  assert.deepEqual(h.requests.filter((r) => r.method === 'POST').map((r) => [r.token, r.path]), [
+    ['synthetic-token-1412', '/user/checkin'], ['synthetic-token-1412', '/lottery/draw'], ['synthetic-token-1412', '/lottery/draw'],
+  ]);
+  assert.equal(state.queue.completed, 3);
+  assert.equal(state.accounts[0].lastSpinResult.kind, 'no-tickets', JSON.stringify({ error: state.accounts[0].error, dashboard: state.accounts[0].dashboard?.lottery, lastResult: state.accounts[0].lastResult }));
+  assert.equal(state.accounts[1].status, 'expired');
+  assert.equal(state.accounts[2].lastSpinResult.count, 2);
+});
+
+test('checkin failure does not prevent independent spins or the next account', async () => {
+  const h = await harness({ route: (r) => r.token === 'synthetic-token-1413' && r.path === '/user/checkin' ? response(null, 503) : undefined });
+  await h.add(1413); await h.add(1414); await h.enable('1413'); await h.enable('1414');
+  await h.send({ type: 'account:automation', accountId: '1413', spinEnabled: true });
+  await h.send({ type: 'queue:start' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.token === 'synthetic-token-1413' && r.path === '/lottery/draw').length, 2);
+  assert.equal(h.requests.filter((r) => r.token === 'synthetic-token-1414' && r.method === 'POST').length, 1);
+});
+
+test('resuming a quarantined spin never runs the separately enabled checkin', async () => {
+  let loseReply = true;
+  const h = await harness({ route: (r) => {
+    if (r.path === '/lottery/draw' && loseReply) throw new Error('Synthetic lost draw response');
+  } });
+  await h.add(2050); await h.enable('2050');
+  await h.send({ type: 'account:automation', accountId: '2050', spinEnabled: true });
+  h.claimed.set('synthetic-token-2050', true);
+  h.lottery.set('synthetic-token-2050', { enabled: true, available_tickets: 1, daily_limit: 1, draws_today: 0, remaining_today: 1 });
+  await h.send({ type: 'automation:wake' });
+  assert.equal((await h.idle()).accounts[0].spinPending, true);
+  loseReply = false;
+  h.claimed.set('synthetic-token-2050', false);
+  h.setTime('2026-11-28T10:00:00Z');
+  h.requests.length = 0;
+  const before = (await h.state()).history.filter((entry) => entry.action === 'checkin').length;
+  assert.equal((await h.send({ type: 'spin:resume', accountId: '2050' })).ok, true);
+  const state = await h.idle();
+  assert.deepEqual(h.requests.filter((r) => r.method === 'POST').map((r) => r.path), ['/lottery/draw']);
+  assert.equal(h.requests.some((r) => r.path === '/user/checkin'), false);
+  assert.equal(state.accounts[0].enabled, true);
+  assert.equal(state.accounts[0].spinPending, false);
+  assert.equal(state.history.filter((entry) => entry.action === 'checkin').length, before);
+});
+
+for (const [name, result, updateWeeklyUsage] of [
+  ['prize index', { prize_index: 0 }, false],
+  ['prize kind', { prize_kind: 'balance' }, false],
+  ['weekly usage without fresh daily allowance', {}, true],
+]) test(`stale lottery allowance after ${name} cannot authorize another spin`, async () => {
+  let status = { enabled: true, available_tickets: 1, daily_limit: 1, draws_today: 0,
+    used_tickets: 3, reset_at: '2026-11-30T16:00:00Z' };
+  const route = (r) => {
+    if (r.path === '/lottery' && r.method === 'GET') return response(status);
+    if (r.path === '/lottery/draw') {
+      if (updateWeeklyUsage) status = { ...status, used_tickets: status.used_tickets + 1 };
+      return response(result);
+    }
+  };
+  const h = await harness({ route });
+  await h.add(2051);
+  await h.send({ type: 'account:automation', accountId: '2051', spinEnabled: true });
+  await h.send({ type: 'automation:wake' });
+  let state = await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+  assert.equal(state.accounts[0].spinPending, true);
+  assert.equal(state.accounts[0].lastSpinResult.kind, 'uncertain');
+  assert.ok(h.chrome.storage.local.data['xingchi.accounts.v1'][0].spinPending);
+  h.advance(31000);
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+  const restored = await harness({ route, local: h.chrome.storage.local.data, session: {}, initialTime: '2026-11-27T09:02:00Z' });
+  restored.profiles.set('synthetic-token-2051', { id: 2051 });
+  await restored.send({ type: 'automation:wake' });
+  state = await restored.idle();
+  assert.equal(state.accounts[0].spinPending, true);
+  assert.equal(restored.requests.some((r) => r.method === 'POST'), false);
+  status = { ...status, available_tickets: 0, draws_today: 1 };
+  assert.equal((await restored.send({ type: 'spin:resume', accountId: '2051' })).ok, true);
+  state = await restored.idle();
+  assert.equal(state.accounts[0].spinPending, false);
+  assert.equal(state.accounts[0].lastSpinResult.count, 1);
+  assert.equal(restored.requests.some((r) => r.method === 'POST'), false);
+});
+
+test('a spin reply without confirmed counter progress is quarantined before another POST', async () => {
+  const h = await harness({ route: (r) => r.path === '/lottery/draw' ? response({ id: 900 }) : undefined });
+  await h.add(1420); await h.send({ type: 'account:automation', accountId: '1420', spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); const state = await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+  assert.equal(state.accounts[0].spinPending, true);
+  h.advance(31000); await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+});
+
+test('spin intent is committed before POST and stop during POST retains it on disk', async () => {
+  const entered = deferred(); const gate = deferred();
+  let h;
+  h = await harness({ route: async (r) => {
+    if (r.path === '/lottery/draw') {
+      assert.ok(h.chrome.storage.local.data['xingchi.accounts.v1'][0].spinPending);
+      entered.resolve(); await gate.promise;
+    }
+  } });
+  await h.add(1421); await h.send({ type: 'account:automation', accountId: '1421', spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); await entered.promise;
+  await h.send({ type: 'queue:stop' }); gate.resolve(); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+  assert.equal((await h.state()).accounts[0].spinPending, true);
+  assert.ok(h.chrome.storage.local.data['xingchi.accounts.v1'][0].spinPending);
+});
+
+test('unresolved checkin cannot be automatically posted again before reset after worker recovery', async () => {
+  const h = await harness({ route: (r) => r.path === '/user/checkin' && r.method === 'POST' ? response({}) : undefined });
+  await h.add(1422); await h.enable('1422');
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.method === 'POST').length, 1);
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  restored.profiles.set('synthetic-token-1422', { id: 1422 });
+  await restored.send({ type: 'automation:wake' }); await restored.idle();
+  assert.equal(restored.requests.filter((r) => r.method === 'POST').length, 0);
+});
+
+test('the extension popup can read state when opened in its own browser tab', async () => {
+  const h = await harness();
+  const result = await h.send({ type: 'state:get' }, {
+    id: h.chrome.runtime.id, tab: { id: 20 }, url: h.chrome.runtime.getURL('popup.html'),
+  });
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.state.accounts, []);
+});
+
+test('other extension resources and external extensions cannot retrieve account state', async () => {
+  const h = await harness();
+  for (const sender of [
+    { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('site-bridge.js') },
+    { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('popup.html.extra') },
+    { id: 'different-extension', url: h.chrome.runtime.getURL('popup.html') },
+  ]) {
+    const result = await h.send({ type: 'state:get' }, sender);
+    assert.equal(result.ok, false);
+    assert.equal(result.error.code, 'UNTRUSTED_SENDER');
+    assert.equal(result.state, undefined);
+  }
 });
 
 test('website senders cannot control the queue or retrieve account state', async () => {
@@ -715,4 +1249,181 @@ test('the site bridge reads only auth_token on an explicit trusted capture and n
   assert.deepEqual(reads, ['auth_token']);
   assert.equal(responses.at(-1).token, 'synthetic-bridge-token');
   assert.equal(responses.at(-1).nonce, 'synthetic-nonce');
+});
+
+test('activity journal survives browser exit with the volatile area empty and never stores raw credentials', async () => {
+  const h = await harness(); await h.add(2001); await h.enable('2001');
+  await h.send({ type: 'account:refresh', accountId: '2001' });
+  await h.send({ type: 'checkin:run', accountId: '2001' });
+  const before = await h.state();
+  assert.deepEqual(before.history.map((entry) => entry.outcome), ['claimed', 'refreshed', 'connected']);
+  const durable = h.chrome.storage.local.data['xingchi.insights.v1'];
+  assert.ok(durable, 'Activity history must be saved to local storage');
+  assert.doesNotMatch(JSON.stringify(durable), /synthetic-token|server-echo-secret|@|Synthetic/);
+  const restored = await harness({ local: h.chrome.storage.local.data, session: {}, initialTime: '2026-11-27T09:01:00Z' });
+  assert.deepEqual((await restored.state()).history, before.history);
+  assert.equal((await restored.state()).accounts[0].status, 'ready');
+});
+
+test('clearing history does not clear pending intents and removal deletes only the removed account history', async () => {
+  const h = await harness({ route: (r) => r.path === '/user/checkin' && r.method === 'POST' ? response({}) : undefined });
+  await h.add(2002); await h.add(2003); await h.enable('2002');
+  await h.send({ type: 'checkin:run', accountId: '2002' });
+  let state = await h.state();
+  assert.equal(state.history[0].outcome, 'submitted-unverified');
+  const intent = h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinPendingUntil;
+  assert.equal((await h.send({ type: 'history:clear' })).ok, true);
+  assert.deepEqual((await h.state()).history, []);
+  assert.equal(h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinPendingUntil, intent);
+  await h.send({ type: 'account:refresh', accountId: '2003' });
+  await h.send({ type: 'account:refresh', accountId: '2002' });
+  await h.send({ type: 'account:remove', accountId: '2002' });
+  state = await h.state();
+  assert.ok(state.history.length > 0);
+  assert.ok(state.history.every((entry) => entry.accountId === '2003'));
+  assert.doesNotMatch(JSON.stringify(h.chrome.storage.local.data['xingchi.insights.v1']), /2002/);
+});
+
+test('the exact dashboard page can read state and refresh all accounts without any automatic POST', async () => {
+  const h = await harness(); await h.add(2010); await h.add(2011);
+  await h.enable('2010'); await h.enable('2011');
+  await h.send({ type: 'account:automation', accountId: '2010', spinEnabled: true });
+  h.requests.length = 0;
+  const sender = { id: h.chrome.runtime.id, tab: { id: 30 }, url: h.chrome.runtime.getURL('dashboard.html') };
+  assert.equal((await h.send({ type: 'state:get' }, sender)).ok, true);
+  assert.equal(h.requests.length, 0);
+  assert.equal((await h.send({ type: 'accounts:refresh' }, sender)).ok, true);
+  const state = await h.idle();
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 0);
+  assert.equal(h.requests.filter((request) => request.path === '/usage/stats?period=today').length, 2);
+  assert.equal(state.history.filter((entry) => entry.action === 'refresh').length, 2);
+  assert.equal(state.history[0].action, 'queue');
+  assert.equal(state.history[0].count, 2);
+  assert.equal(state.history[0].outcome, 'completed');
+  const opens = h.requests.length;
+  assert.equal((await h.send({ type: 'dashboard:open' })).ok, true);
+  assert.equal([...h.tabs.values()].at(-1).url, h.chrome.runtime.getURL('dashboard.html'));
+  assert.equal(h.requests.length, opens);
+  for (const url of ['dashboard.html?next=evil', 'dashboard.html.evil', 'dashboard.js']) {
+    assert.equal((await h.send({ type: 'history:clear' }, { ...sender, url: h.chrome.runtime.getURL(url) })).ok, false);
+  }
+});
+
+test('badge counts accounts needing attention while desktop notifications remain disabled by default', async () => {
+  const h = await harness(); await h.add(2020);
+  const noSession = await harness({ local: { 'xingchi.accounts.v1': h.chrome.storage.local.data['xingchi.accounts.v1'] } });
+  const state = await noSession.state();
+  assert.deepEqual(state.alerts, [{ accountId: '2020', code: 'NEEDS_LOGIN' }]);
+  assert.equal(state.alertSettings.desktop, false);
+  assert.equal(noSession.badges.at(-1)?.text, '1');
+  assert.equal(noSession.notices.length, 0);
+});
+
+test('desktop alerts require actual optional permission, persist opt-in and deduplicate across worker recovery', async () => {
+  const h = await harness(); await h.add(2021);
+  await h.send({ type: 'account:refresh', accountId: '2021' });
+  const settings = { desktop: true, lowBalance: 20, quietStart: 0, quietEnd: 0 };
+  assert.equal((await h.send({ type: 'alerts:configure', ...settings })).ok, false);
+  assert.equal((await h.state()).alertSettings.desktop, false);
+  h.chrome.permissions.granted = true;
+  assert.equal((await h.send({ type: 'alerts:configure', ...settings })).ok, true);
+  assert.equal(h.notices.length, 1);
+  assert.equal(h.badges.at(-1).text, '1');
+  assert.doesNotMatch(JSON.stringify(h.notices), /synthetic-token|Synthetic|@example/);
+  await h.send({ type: 'account:refresh', accountId: '2021' });
+  assert.equal(h.notices.length, 1);
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data,
+    notificationsGranted: true, initialTime: '2026-11-27T10:00:00Z' });
+  assert.equal((await restored.state()).alertSettings.desktop, true);
+  assert.equal(restored.notices.length, 0, 'The same unresolved alert is not sent again after worker restart');
+  await restored.emit(restored.chrome.notifications.onClicked, 'xingchi.summary');
+  assert.equal([...restored.tabs.values()].at(-1).url, restored.chrome.runtime.getURL('dashboard.html'));
+});
+
+test('quiet hours suppress desktop notices but keep badge and journal available', async () => {
+  const h = await harness({ notificationsGranted: true }); await h.add(2022);
+  await h.send({ type: 'account:refresh', accountId: '2022' });
+  assert.equal((await h.send({ type: 'alerts:configure', desktop: true, lowBalance: 20, quietStart: 0, quietEnd: 23 })).ok, true);
+  assert.equal(h.notices.length, 0);
+  assert.equal(h.badges.at(-1).text, '1');
+  assert.ok((await h.state()).history.length > 0);
+  assert.equal((await h.send({ type: 'alerts:configure', desktop: false, lowBalance: -1, quietStart: 0, quietEnd: 0 })).ok, false);
+});
+
+test('usage freshness is attached to the usage GET rather than unrelated checkin work', async () => {
+  const h = await harness(); await h.add(2030); await h.enable('2030');
+  await h.send({ type: 'account:refresh', accountId: '2030' });
+  const before = (await h.state()).accounts[0].usageCheckedAt;
+  assert.equal(before, '2026-11-27T09:00:00.000Z');
+  h.advance(86400000);
+  await h.send({ type: 'checkin:run', accountId: '2030' });
+  const account = (await h.state()).accounts[0];
+  assert.notEqual(account.lastCheckedAt, before);
+  assert.equal(account.usageCheckedAt, before);
+});
+
+test('journal records the actual reset trigger for both account results and queue summary', async () => {
+  const h = await harness(); await h.add(2040); await h.enable('2040');
+  const state = await h.emit(h.chrome.alarms.onAlarm, { name: 'xingchi.reset' });
+  assert.equal(state.history.find((entry) => entry.action === 'checkin').source, 'reset');
+  assert.equal(state.history[0].action, 'queue');
+  assert.equal(state.history[0].source, 'reset');
+});
+
+test('unreadable spin eligibility is an actionable alert and cannot make a batch look successful', async () => {
+  const h = await harness(); await h.add(2041);
+  await h.send({ type: 'account:automation', accountId: '2041', spinEnabled: true });
+  h.lottery.set('synthetic-token-2041', { enabled: true, available_tickets: 2 });
+  await h.send({ type: 'queue:start' });
+  const state = await h.idle();
+  assert.deepEqual(state.alerts, [{ accountId: '2041', code: 'SPIN_UNKNOWN' }]);
+  assert.equal(state.history.find((entry) => entry.action === 'spin').outcome, 'error');
+  assert.equal(state.history[0].outcome, 'partial');
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 0);
+});
+
+test('stopping a read-only refresh-all aborts the active GET and prevents the next account', async () => {
+  const entered = deferred(); const gate = deferred(); let held = false;
+  const h = await harness({ route: async (request) => {
+    if (held && request.path === '/user/profile') { entered.resolve(); await gate.promise; }
+  } });
+  await h.add(2042); await h.add(2043); h.requests.length = 0; held = true;
+  await h.send({ type: 'accounts:refresh' }); await entered.promise;
+  await h.send({ type: 'queue:stop' }); gate.resolve();
+  const state = await h.idle();
+  assert.equal(h.requests.some((request) => request.token === 'synthetic-token-2043'), false);
+  assert.equal(state.history[0].action, 'queue');
+  assert.equal(state.history[0].outcome, 'cancelled');
+  assert.equal(h.requests.some((request) => request.method === 'POST'), false);
+});
+
+test('notification incidents resolve only after evidence and a new low balance respects the cooldown', async () => {
+  const h = await harness({ notificationsGranted: true }); await h.add(2044);
+  await h.send({ type: 'alerts:configure', desktop: true, lowBalance: 20, quietStart: 0, quietEnd: 0 });
+  await h.send({ type: 'account:refresh', accountId: '2044' });
+  assert.equal(h.notices.length, 1);
+  h.profiles.get('synthetic-token-2044').balance = 25;
+  await h.send({ type: 'account:refresh', accountId: '2044' });
+  assert.equal(h.badges.at(-1).text, '');
+  h.profiles.get('synthetic-token-2044').balance = 5;
+  await h.send({ type: 'account:refresh', accountId: '2044' });
+  assert.equal(h.notices.length, 1, 'A new incident inside five minutes is batched rather than spammed');
+  h.advance(5 * 60000);
+  await h.send({ type: 'account:refresh', accountId: '2044' });
+  assert.equal(h.notices.length, 2);
+  const local = h.chrome.storage.local.data;
+  const restored = await harness({ local, session: {}, notificationsGranted: true, initialTime: '2026-11-27T10:00:00Z' });
+  restored.profiles.set('synthetic-token-2044', { id: 2044, balance: 5 });
+  await restored.send({ type: 'account:refresh', accountId: '2044' });
+  assert.equal(restored.notices.length, 0, 'No metrics after browser exit is not evidence that a low balance was resolved');
+});
+
+test('journal reads prune expired entries from disk without writing the same journal on every state read', async () => {
+  const h = await harness(); await h.add(2045);
+  const writes = () => h.chrome.storage.local.writes.filter((write) => write['xingchi.insights.v1']).length;
+  const before = writes(); await h.state(); await h.state();
+  assert.equal(writes(), before);
+  h.advance(31 * 86400000);
+  assert.deepEqual((await h.state()).history, []);
+  assert.deepEqual(h.chrome.storage.local.data['xingchi.insights.v1'].history, []);
 });

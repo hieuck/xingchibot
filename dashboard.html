@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f5f7fb">
+  <title>Bảng điều khiển · XingchiBot</title>
+  <link rel="stylesheet" href="dashboard.css">
+  <script src="dashboard-model.js" defer></script>
+  <script src="dashboard.js" defer></script>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand-mark" aria-hidden="true">X</div>
+    <div class="brand-copy">
+      <p class="eyebrow">XINGCHIBOT · 0.3</p>
+      <h1>Bảng điều khiển</h1>
+      <p class="header-subtitle">Tổng quan tài khoản, kết quả và cảnh báo</p>
+    </div>
+    <a class="button popup-link" href="popup.html">Quản lý tài khoản</a>
+  </header>
+
+  <main>
+    <p id="feedback" class="notice" data-tone="info" role="status" aria-live="polite" hidden></p>
+    <button id="retry-state" class="button" type="button" hidden>Thử kết nối lại</button>
+    <section class="summary-grid" aria-label="Tổng quan">
+      <article class="summary-card">
+        <p class="summary-label">Tài khoản</p>
+        <p id="account-total" class="summary-value">—</p>
+        <p class="summary-note">Đã kết nối với tiện ích</p>
+      </article>
+      <article class="summary-card attention-card">
+        <p class="summary-label">Cần chú ý</p>
+        <p id="attention-total" class="summary-value">—</p>
+        <p class="summary-note">Đếm mỗi tài khoản một lần</p>
+      </article>
+      <article class="summary-card">
+        <p class="summary-label">Tổng số dư</p>
+        <p id="balance-total" class="summary-value">—</p>
+        <p id="balance-coverage" class="summary-note">Chờ dữ liệu</p>
+      </article>
+      <article class="summary-card cost-card">
+        <p class="summary-label">Chi phí thực tế hôm nay</p>
+        <div id="cost-total" class="summary-value summary-groups">—</div>
+        <p id="cost-coverage" class="summary-note">Chỉ tính dữ liệu kiểm tra hôm nay</p>
+      </article>
+    </section>
+
+    <section class="panel accounts-panel" aria-labelledby="accounts-title">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">TÀI KHOẢN</p>
+          <h2 id="accounts-title" tabindex="-1">Tài khoản của bạn</h2>
+          <p class="muted">Số liệu thiếu hiển thị bằng dấu —; xem thời điểm kiểm tra trước khi đối chiếu.</p>
+        </div>
+        <div class="action-group" aria-label="Thao tác hàng đợi">
+          <button id="refresh-all" class="button primary" type="button" disabled>Làm mới tất cả</button>
+          <button id="start-queue" class="button" type="button" disabled>Bắt đầu hàng đợi</button>
+          <button id="stop-queue" class="button quiet-danger" type="button" disabled>Dừng hàng đợi</button>
+        </div>
+      </div>
+      <div class="queue-state" aria-live="polite">
+        <span id="queue-badge" class="badge">Đang tải</span>
+        <span id="queue-status" class="muted">Đang kết nối với tiện ích…</span>
+      </div>
+      <div class="filter-bar">
+        <div class="field search-field">
+          <label for="account-search">Tìm nhãn, ID hoặc email</label>
+          <input id="account-search" type="search" autocomplete="off" placeholder="Nhập từ khóa…" disabled>
+        </div>
+        <div class="field">
+          <label for="account-filter">Lọc tài khoản</label>
+          <select id="account-filter" disabled>
+            <option value="all">Tất cả tài khoản</option>
+            <option value="attention">Cần chú ý</option>
+            <option value="expired">Hết phiên</option>
+            <option value="not-checked-in">Chưa điểm danh</option>
+            <option value="tickets">Còn vé</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="account-sort">Sắp xếp</label>
+          <select id="account-sort" disabled>
+            <option value="name">Tên A–Z</option>
+            <option value="balance-desc">Số dư cao → thấp</option>
+            <option value="balance-asc">Số dư thấp → cao</option>
+            <option value="cost-desc">Chi phí thực tế cao → thấp</option>
+            <option value="cost-asc">Chi phí thực tế thấp → cao</option>
+            <option value="updated-desc">Cập nhật mới nhất</option>
+            <option value="updated-asc">Cập nhật cũ nhất</option>
+          </select>
+        </div>
+      </div>
+      <p id="account-count" class="result-count" aria-live="polite">—</p>
+      <div id="account-list" class="account-grid" aria-live="polite" aria-busy="true"></div>
+      <div id="account-empty" class="empty-state" hidden>
+        <strong>Chưa có tài khoản để hiển thị</strong>
+        <p>Thêm hoặc xác minh tài khoản trong cửa sổ quản lý.</p>
+        <a class="button" href="popup.html">Mở quản lý tài khoản</a>
+      </div>
+      <div id="account-no-results" class="empty-state" hidden>
+        <strong>Không tìm thấy tài khoản phù hợp</strong>
+        <p>Thử đổi từ khóa hoặc bộ lọc.</p>
+      </div>
+    </section>
+
+    <div class="lower-grid">
+      <section class="panel history-panel" aria-labelledby="history-title">
+        <div class="section-heading compact-heading">
+          <div>
+            <p class="eyebrow">NHẬT KÝ</p>
+            <h2 id="history-title">Kết quả đã ghi nhận</h2>
+            <p class="muted">Tối đa 1.000 kết quả trong 30 ngày; đây không phải lịch sử giao dịch từ Xingchi.</p>
+          </div>
+          <button id="clear-history" class="button quiet-danger" type="button" disabled>Xóa nhật ký</button>
+        </div>
+        <div class="filter-bar history-filters">
+          <div class="field">
+            <label for="history-account">Tài khoản</label>
+            <select id="history-account" disabled>
+              <option value="all">Tất cả</option>
+              <option value="queue">Hàng đợi</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="history-outcome">Kết quả</label>
+            <select id="history-outcome" disabled>
+              <option value="all">Tất cả kết quả</option>
+              <option value="connected">Đã kết nối</option>
+              <option value="refreshed">Đã làm mới</option>
+              <option value="partial">Dữ liệu một phần</option>
+              <option value="claimed">Đã điểm danh</option>
+              <option value="already-claimed">Đã nhận hôm nay</option>
+              <option value="disabled">Đã tắt</option>
+              <option value="submitted-unverified">Đã gửi, chưa xác minh</option>
+              <option value="spun">Đã spin</option>
+              <option value="no-tickets">Hết vé</option>
+              <option value="daily-limit">Đạt giới hạn ngày</option>
+              <option value="uncertain">Chưa rõ kết quả</option>
+              <option value="error">Có lỗi</option>
+              <option value="cancelled">Đã hủy</option>
+              <option value="needs-login">Cần đăng nhập</option>
+              <option value="completed">Hoàn tất</option>
+            </select>
+          </div>
+        </div>
+        <p id="history-count" class="result-count" aria-live="polite"></p>
+        <div id="history-list" class="history-list" aria-live="polite"></div>
+        <p id="history-empty" class="empty-inline" hidden>Chưa có kết quả khớp bộ lọc.</p>
+      </section>
+
+      <section class="panel alert-panel" aria-labelledby="alerts-title">
+        <div class="section-heading compact-heading">
+          <div>
+            <p class="eyebrow">CẢNH BÁO</p>
+            <h2 id="alerts-title">Tài khoản cần xử lý</h2>
+          </div>
+        </div>
+        <div id="alerts-list" class="alerts-list" aria-live="polite"></div>
+        <p id="alerts-empty" class="empty-inline" hidden>Hiện không có cảnh báo cần xử lý.</p>
+        <form id="alert-settings-form" class="settings-form">
+          <h3>Cảnh báo tùy chọn</h3>
+          <label class="toggle-row" for="desktop-alerts">
+            <input id="desktop-alerts" type="checkbox" disabled>
+            <span><strong>Thông báo trên desktop</strong><small>Cần cấp quyền trình duyệt; nội dung không có email hoặc nhãn tài khoản.</small></span>
+          </label>
+          <div class="field">
+            <label for="low-balance">Cảnh báo khi số dư thấp hơn (đơn vị từ nguồn)</label>
+            <input id="low-balance" type="number" min="0" step="any" inputmode="decimal" placeholder="Để trống để tắt" disabled>
+          </div>
+          <fieldset class="quiet-fields">
+            <legend>Giờ yên lặng theo giờ thiết bị</legend>
+            <div class="quiet-range">
+              <div class="field">
+                <label for="quiet-start">Bắt đầu</label>
+                <select id="quiet-start" disabled></select>
+              </div>
+              <span class="range-separator" aria-hidden="true">đến</span>
+              <div class="field">
+                <label for="quiet-end">Kết thúc</label>
+                <select id="quiet-end" disabled></select>
+              </div>
+            </div>
+            <p id="quiet-note" class="hint">—</p>
+          </fieldset>
+          <button id="save-alert-settings" class="button primary" type="submit" disabled>Lưu cài đặt cảnh báo</button>
+        </form>
+      </section>
+    </div>
+  </main>
+  <footer>
+    <p>Dữ liệu do tiện ích ghi nhận. Không có dữ liệu không đồng nghĩa với giá trị 0.</p>
+    <p>Thêm tài khoản và cấu hình tự động trong <a href="popup.html">cửa sổ quản lý</a>.</p>
+  </footer>
+</body>
+</html>
