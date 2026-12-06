@@ -31,6 +31,20 @@
           <button id="capture-account" class="button" type="button" disabled>Xác minh đăng nhập</button>
         </div>
         <p class="hint">Mỗi lần thêm, kiểm tra đúng ID và email trước khi xác nhận.</p>
+        <details class="register-entry">
+          <summary>Đăng ký nhanh</summary>
+          <form id="register-form" autocomplete="off">
+            <label for="register-email">Email</label>
+            <input id="register-email" name="email" type="email" autocomplete="username" spellcheck="false" required disabled>
+            <label for="register-password">Mật khẩu</label>
+            <input id="register-password" name="password" type="password" autocomplete="new-password" minlength="6" required disabled>
+            <label for="register-invite">Mã mời (tuỳ chọn)</label>
+            <input id="register-invite" name="invite" type="text" maxlength="120" autocomplete="off" spellcheck="false" disabled>
+            <button id="register-submit" class="button full-width" type="submit" disabled>Điền sẵn & chờ CAPTCHA</button>
+          </form>
+          <p id="register-status" class="hint" role="status" aria-live="polite" hidden></p>
+          <p class="hint">Script điền sẵn email/mật khẩu rồi chờ bạn giải CAPTCHA (Turnstile) và tự bấm Đăng ký. Mật khẩu chỉ đi qua bộ nhớ tiện ích, không lưu. Nếu trang đòi xác minh email, hoàn tất rồi đăng nhập và dùng "Thêm tài khoản" như bình thường.</p>
+        </details>
         <details class="manual-entry">
           <summary>Thêm bằng access token</summary>
           <form id="manual-form" autocomplete="off">

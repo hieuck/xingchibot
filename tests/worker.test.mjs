@@ -41,16 +41,18 @@ function storageArea(initial = {}) {
   };
 }
 
-async function harness({ local = {}, session = {}, alarms: initialAlarms = [], route, timeoutRequests = false, localAccessLevel = true, sessionAccessLevel = true, notificationsGranted = false, initialTime = '2026-11-27T09:00:00Z', deferTabLoad = false } = {}) {
+async function harness({ local = {}, session = {}, alarms: initialAlarms = [], route, timeoutRequests = false, localAccessLevel = true, sessionAccessLevel = true, notificationsGranted = false, initialTime = '2026-11-27T09:00:00Z', deferTabLoad = false, legacyAuthToken = null } = {}) {
   let now = Date.parse(initialTime);
   let nextTab = 10;
   const requests = [];
   const broadcasts = [];
   const notices = [];
   const badges = [];
+  const registerStarts = [];
   const reloads = [];
-  const injected = [];
-  const actions = [];
+    const updates = [];
+    const injected = [];
+    const actions = [];
   const tabs = new Map();
   const alarms = new Map(initialAlarms.map((alarm) => [alarm.name, clone(alarm)]));
   const profiles = new Map();
@@ -76,16 +78,34 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     tabs: {
       onRemoved: event(), onUpdated: event(),
       async create(options) {
-        const tab = { id: nextTab++, url: options.url, token: null, status: deferTabLoad ? 'loading' : 'complete' };
+        const tab = { id: nextTab++, url: options.url, token: null, status: deferTabLoad ? 'loading' : 'complete', store: new Map() };
         tabs.set(tab.id, tab);
+        if (options.url.includes('/register') && legacyAuthToken) {
+          // A pre-existing session lives in this tab; the site bounces /register to /login.
+          tab.store.set('auth_token', legacyAuthToken);
+        }
+        applySiteRedirect(tab);
         return clone(tab);
       },
       async get(id) { if (!tabs.has(id)) throw new Error('No tab'); return clone(tabs.get(id)); },
+      async update(id, options) {
+        const tab = tabs.get(id);
+        if (!tab) throw new Error('No tab');
+        if (options?.url) tab.url = options.url;
+        if (options?.url) applySiteRedirect(tab);
+        updates.push(tab.url);
+        actions.push(`update:${id}:${tab.url}`);
+        return clone(tab);
+      },
       async reload(id) { reloads.push(id); actions.push(`reload:${id}`); },
       async sendMessage(id, message, options) {
         const tab = tabs.get(id);
-        assert.equal(message.type, 'site:capture');
         assert.equal(options.frameId, 0);
+        if (message.type === 'register:start') {
+          registerStarts.push({ email: message.email, password: message.password, invite: message.invite, tabId: id });
+          return { ok: true };
+        }
+        assert.equal(message.type, 'site:capture');
         return { ok: true, nonce: message.nonce, token: tab.token };
       },
     },
@@ -93,19 +113,21 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
       async executeScript(injection) {
         injected.push(injection);
         actions.push(`inject:${injection.target?.tabId}`);
-        // Simulate the page context: the injected function runs and can read/write localStorage.
+        // Simulate the page context: the injected function runs against the target tab's
+        // localStorage so a removed auth_token actually persists (drives the site redirect).
         const fn = injection.func;
         if (typeof fn === 'function') {
-          const store = new Map();
+          const tab = tabs.get(injection.target?.tabId);
+          const store = tab?.store ?? new Map();
           const sandbox = { localStorage: {
             getItem: (k) => (store.has(k) ? store.get(k) : null),
             setItem: (k, v) => store.set(k, v),
             removeItem: (k) => store.delete(k),
+            clear: () => store.clear(),
           } };
           const fnAsText = fn.toString();
-          // Execute the injected function with the synthetic localStorage in scope.
-          const runner = new Function('localStorage', `"use strict";\n${fnAsText}\n`);
-          try { runner(sandbox.localStorage); } catch { /* ignore */ }
+          const runner = new Function('localStorage', `"use strict"; return (${fnAsText});`);
+          try { runner(sandbox.localStorage)(); } catch { /* ignore */ }
         }
         return { result: undefined };
       },
@@ -117,6 +139,14 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
       async clear(name) { return alarms.delete(name); },
     },
   };
+  // Site behavior stub: /register bounces to /login?redirect=/dashboard when a legacy
+  // auth_token is still in the tab's localStorage (mirrors the real site redirect).
+  function applySiteRedirect(tab) {
+    if (tab.url.includes('/register') && tab.store.has('auth_token')) {
+      tab.url = '/login?redirect=/dashboard';
+    }
+  }
+
   if (!localAccessLevel) delete chrome.storage.local.setAccessLevel;
   if (!sessionAccessLevel) delete chrome.storage.session.setAccessLevel;
   const fetchMock = async (url, options = {}) => {
@@ -188,6 +218,14 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     });
   }
   async function state() { const result = await send({ type: 'state:get' }); assert.equal(result.ok, true); return result.state; }
+  // Content-script → SW messages return false (channel not kept open). Dispatch directly
+  // and wait for the fire-and-forget work (auto-detect / publish) to settle.
+  async function dispatch(message, from = { id: chrome.runtime.id, url: extensionURL + 'register-helper.js' }) {
+    const listener = chrome.runtime.onMessage.listeners[0];
+    listener(clone(message), from, () => {});
+    await tick();
+    await idle();
+  }
   async function add(id, token = `synthetic-token-${id}`, label, enabled = false) {
     profiles.set(token, { id, username: `Synthetic ${id}`, email: `synthetic-${id}@example.invalid`, balance: 10, token: 'server-echo-secret' });
     assert.equal((await send({ type: 'account:add' })).ok, true);
@@ -221,7 +259,7 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     const changeInfo = { status: 'complete' };
     for (const listener of chrome.tabs.onUpdated.listeners) listener(id, changeInfo, clone(tab));
   }
-  return { chrome, requests, broadcasts, notices, badges, reloads, injected, actions, tabs, alarms, profiles, claimed, lottery, logs, send, state, add, enable, idle, emit, completeTab,
+  return { chrome, requests, broadcasts, notices, badges, registerStarts, reloads, updates, injected, actions, tabs, alarms, profiles, claimed, lottery, logs, send, state, add, enable, idle, emit, dispatch, completeTab,
     setTime: (iso) => { now = Date.parse(iso); }, advance: (milliseconds) => { now += milliseconds; } };
 }
 
@@ -1408,7 +1446,8 @@ test('desktop alerts require actual optional permission, persist opt-in and dedu
   h.chrome.permissions.granted = true;
   assert.equal((await h.send({ type: 'alerts:configure', ...settings })).ok, true);
   assert.equal(h.notices.length, 1);
-  assert.equal(h.badges.at(-1).text, '1');
+  // Badge giờ ưu tiên tổng vé quay khả dụng (mock mặc định 2), không phải số alert.
+  assert.equal(h.badges.at(-1).text, '2');
   assert.doesNotMatch(JSON.stringify(h.notices), /synthetic-token|Synthetic|@example/);
   await h.send({ type: 'account:refresh', accountId: '2021' });
   assert.equal(h.notices.length, 1);
@@ -1425,7 +1464,8 @@ test('quiet hours suppress desktop notices but keep badge and journal available'
   await h.send({ type: 'account:refresh', accountId: '2022' });
   assert.equal((await h.send({ type: 'alerts:configure', desktop: true, lowBalance: 20, quietStart: 0, quietEnd: 23 })).ok, true);
   assert.equal(h.notices.length, 0);
-  assert.equal(h.badges.at(-1).text, '1');
+  // Badge giờ ưu tiên tổng vé quay khả dụng (mock mặc định 2), không phải số alert.
+  assert.equal(h.badges.at(-1).text, '2');
   assert.ok((await h.state()).history.length > 0);
   assert.equal((await h.send({ type: 'alerts:configure', desktop: false, lowBalance: -1, quietStart: 0, quietEnd: 0 })).ok, false);
 });
@@ -1484,7 +1524,8 @@ test('notification incidents resolve only after evidence and a new low balance r
   assert.equal(h.notices.length, 1);
   h.profiles.get('synthetic-token-2044').balance = 25;
   await h.send({ type: 'account:refresh', accountId: '2044' });
-  assert.equal(h.badges.at(-1).text, '');
+  // Không còn alert, nhưng badge vẫn hiển thị số vé quay khả dụng (2).
+  assert.equal(h.badges.at(-1).text, '2');
   h.profiles.get('synthetic-token-2044').balance = 5;
   await h.send({ type: 'account:refresh', accountId: '2044' });
   assert.equal(h.notices.length, 1, 'A new incident inside five minutes is batched rather than spammed');
@@ -1496,6 +1537,99 @@ test('notification incidents resolve only after evidence and a new low balance r
   restored.profiles.set('synthetic-token-2044', { id: 2044, balance: 5 });
   await restored.send({ type: 'account:refresh', accountId: '2044' });
   assert.equal(restored.notices.length, 0, 'No metrics after browser exit is not evidence that a low balance was resolved');
+});
+
+test('icon shows total available spins, falling back to alerts only when no tickets', async () => {
+  const h = await harness(); await h.add(2050); await h.enable('2050'); await h.add(2051); await h.enable('2051');
+  await h.send({ type: 'account:refresh', accountId: '2050' });
+  await h.send({ type: 'account:refresh', accountId: '2051' });
+  // Mặc định mock: 2 vé/tài khoản → tổng 4.
+  assert.equal(h.badges.at(-1).text, '4');
+
+  // Không còn vé nào → quay về số alert.
+  h.lottery.set('synthetic-token-2050', { enabled: true, available_tickets: 0, remaining_today: 7, draws_today: 3 });
+  h.lottery.set('synthetic-token-2051', { enabled: true, available_tickets: 0, remaining_today: 7, draws_today: 3 });
+  await h.send({ type: 'account:refresh', accountId: '2050' });
+  await h.send({ type: 'account:refresh', accountId: '2051' });
+  assert.equal(h.badges.at(-1).text, '');
+
+  // Vé quay ưu tiên số cảnh báo khi có cả hai.
+  h.lottery.set('synthetic-token-2050', { enabled: true, available_tickets: 3, remaining_today: 7, draws_today: 3 });
+  await h.send({ type: 'account:refresh', accountId: '2050' });
+  assert.equal(h.badges.at(-1).text, '3');
+});
+
+test('quick register opens /register, fills via helper with in-memory credentials, and never persists the password', async () => {
+  // Regression: a pre-existing session makes the real site bounce /register -> /login?redirect=/dashboard.
+  // The extension must drop that session and re-navigate to /register so the helper can fill the form.
+  const h = await harness({ legacyAuthToken: 'legacy.session.token.abc123' });
+  const password = 'S3cret-Passw0rd!';
+  const result = await h.send({ type: 'account:register', email: 'newbie@example.invalid', password, invite: 'INVITE9' });
+  assert.equal(result.ok, true);
+  const state = result.state;
+  // Ends on /register, NOT the bounce target /login (site redirect was defeated).
+  const tab = [...h.tabs.values()].at(-1);
+  assert.equal(tab.url, 'https://xingchiapi.com/register');
+  assert.ok(!tab.url.includes('/login?redirect'));
+  // Legacy session is cleared so the new account's token is detected as new.
+  assert.ok(h.injected.length >= 1);
+  assert.ok(!tab.store.has('auth_token'), 'legacy token must be removed from the tab');
+  assert.ok(h.updates.length >= 1);
+  // The helper received the credentials to fill the form.
+  assert.equal(h.registerStarts.length, 1);
+  assert.equal(h.registerStarts[0].email, 'newbie@example.invalid');
+  assert.equal(h.registerStarts[0].password, password);
+  assert.equal(h.registerStarts[0].invite, 'INVITE9');
+  assert.equal(h.registerStarts[0].tabId, tab.id);
+  // Pending is an auto-confirm register flow awaiting the new session.
+  assert.equal(state.pending.status, 'awaiting-capture');
+  assert.equal(state.pending.accountId, null);
+  assert.equal(state.register.code, 'opened');
+  // The password must never land in storage, snapshots, broadcasts, or logs.
+  const dump = JSON.stringify([state, h.chrome.storage.local.data, h.chrome.storage.session.data, h.broadcasts, h.logs, h.requests]);
+  assert.ok(!dump.includes(password), 'password must not be persisted or logged');
+  assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes('newbie@example.invalid'), 'email should not be parked in pending storage');
+});
+
+test('quick register rejects bad input without opening a tab', async () => {
+  const h = await harness();
+  const badEmail = await h.send({ type: 'account:register', email: 'not-an-email', password: 'longenough1' });
+  assert.equal(badEmail.ok, false);
+  assert.equal(badEmail.error.code, 'INVALID_REGISTER');
+  const shortPass = await h.send({ type: 'account:register', email: 'ok@example.invalid', password: '123' });
+  assert.equal(shortPass.ok, false);
+  assert.equal(shortPass.error.code, 'INVALID_REGISTER');
+  assert.equal(h.tabs.size, 0, 'no tab should open for invalid input');
+  assert.equal(h.registerStarts.length, 0);
+});
+
+test('register progress from the helper updates the popup snapshot without a response channel', async () => {
+  const h = await harness();
+  await h.send({ type: 'account:register', email: 'newbie@example.invalid', password: 'longenough1' });
+  assert.equal((await h.state()).register.code, 'opened');
+  await h.dispatch({ type: 'register:progress', code: 'filled' });
+  assert.equal((await h.state()).register.code, 'filled');
+  await h.dispatch({ type: 'register:progress', code: 'success', hasSession: true });
+  const state = await h.state();
+  assert.equal(state.register.code, 'success');
+  assert.equal(state.register.hasSession, true);
+});
+
+test('after registration the new session is auto-detected and the account is added without confirmation', async () => {
+  const h = await harness();
+  const newToken = 'brand-new-register-session';
+  h.profiles.set(newToken, { id: 3100, username: 'Newbie', email: 'newbie@example.invalid', balance: 5 });
+  await h.send({ type: 'account:register', email: 'newbie@example.invalid', password: 'longenough1' });
+  // The site logs the user in and the bridge detects the new token.
+  const tab = [...h.tabs.values()].at(-1);
+  tab.token = newToken;
+  await h.dispatch({ type: 'site:token-detected', token: newToken });
+  const state = await h.state();
+  assert.equal(state.accounts.length, 1);
+  assert.equal(state.accounts[0].accountId, '3100');
+  assert.equal(state.accounts[0].label, 'Newbie');
+  assert.equal(state.pending, null, 'pending is cleared after auto-confirm');
+  assert.equal(h.chrome.storage.local.data[tokenKey('3100')], newToken);
 });
 
 test('journal reads prune expired entries from disk without writing the same journal on every state read', async () => {

@@ -67,6 +67,7 @@ importScripts('insights.js');
     BUSY: 'Tài khoản đang được xử lý.', CHECKIN_ALREADY_CLAIMED: 'Tài khoản đã nhận điểm danh hôm nay.',
     SPIN_UNKNOWN: 'Chưa xác định được số vé hoặc giới hạn quay của tài khoản.',
     SPIN_UNCERTAIN: 'Chưa xác minh được lượt quay trước. Kiểm tra lịch sử trước khi cho phép tiếp tục.',
+    INVALID_REGISTER: 'Thông tin đăng ký chưa hợp lệ. Nhập email hợp lệ và mật khẩu tối thiểu 6 ký tự.',
     NOTIFICATIONS_DENIED: 'Chưa được cấp quyền thông báo. Bật quyền trực tiếp trong bảng tổng hợp.',
   };
 
@@ -74,6 +75,7 @@ importScripts('insights.js');
   const accounts = new Map();
   const jobs = new Map();
   let pending = null;
+  let registerProgress = null;
   let captureBusy = false;
   let confirmationBusy = false;
   let workTail = Promise.resolve();
@@ -212,6 +214,7 @@ importScripts('insights.js');
           lastCheckedAt: account.lastCheckedAt, usageCheckedAt: account.usageCheckedAt, lastResult: account.lastResult, error: account.error,
         };
       }),
+      register: registerProgress,
       pending: pending ? {
         tabId: pending.tabId, accountId: pending.accountId, identity: pending.identity,
         status: pending.accountId ? 'awaiting-confirmation' : 'awaiting-capture', expiresAt: pending.expiresAt,
@@ -250,13 +253,34 @@ importScripts('insights.js');
     });
   }
 
+  function totalAvailableSpins() {
+    let total = 0;
+    let hasData = false;
+    for (const account of accounts.values()) {
+      const lottery = account.dashboard?.lottery;
+      if (!lottery || lottery.enabled === false) continue;
+      const spins = Number(lottery.available_tickets);
+      if (Number.isFinite(spins)) { total += Math.max(0, spins); hasData = true; }
+    }
+    return hasData ? total : null;
+  }
+
+  async function syncIcon(alerts = insightsAPI.alertsFor(accounts.values(), insights.settings)) {
+    try {
+      const spins = totalAvailableSpins();
+      // Ưu tiên số vé quay khả dụng; không có dữ liệu vé thì hiển thị số cảnh báo.
+      const text = spins !== null && spins > 0
+        ? (spins > 99 ? '99+' : String(spins))
+        : (alerts.length ? (alerts.length > 99 ? '99+' : String(alerts.length)) : '');
+      await chrome.action?.setBadgeBackgroundColor({ color: spins ? '#1d4ed8' : '#b45309' });
+      await chrome.action?.setBadgeText({ text });
+    } catch { /* A badge failure must not interrupt a safely locked job. */ }
+  }
+
   function syncAlerts(summary = null) {
     const task = alertTail.then(async () => {
       const alerts = insightsAPI.alertsFor(accounts.values(), insights.settings);
-      try {
-        await chrome.action?.setBadgeBackgroundColor({ color: '#b45309' });
-        await chrome.action?.setBadgeText({ text: alerts.length ? alerts.length > 99 ? '99+' : String(alerts.length) : '' });
-      } catch { /* A badge failure must not interrupt a safely locked job. */ }
+      await syncIcon(alerts);
       installNotificationListener();
       if (queue.running || [...accounts.values()].some((account) => account.busy)) return;
       const active = new Set(alerts.map((alert) => alert.accountId));
@@ -529,6 +553,60 @@ importScripts('insights.js');
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } });
       await chrome.tabs.reload(tab.id);
     } catch { /* Trang có thể chặn inject; user vẫn đăng nhập được và auto-detect bắt token. */ }
+    await publish();
+  }
+
+  async function registerAccount(email, password, invite) {
+    if (captureBusy || confirmationBusy) fail('BUSY');
+    if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail('INVALID_REGISTER');
+    if (typeof password !== 'string' || password.length < 6) fail('INVALID_REGISTER');
+    if (invite !== undefined && invite !== null && (typeof invite !== 'string' || invite.length > 120)) fail('INVALID_MESSAGE');
+    const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/register', active: true });
+    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null, autoConfirm: true, mode: 'register' };
+    await store(() => chrome.storage.session.set({ [PENDING_KEY]: pending }));
+    await waitForTabComplete(tab.id);
+    // Xoá session cũ rồi ĐIỀU HƯỚNG CỨNG về /register. Không dùng tabs.reload(): nếu site đã
+    // redirect /register -> /dashboard (hay /login?redirect=/dashboard) do session cũ, reload
+    // sẽ nạp lại URL đó và tab kẹt, helper (chỉ chạy trên /register) không điền được.
+    // Xoá token rồi push đúng /register để form luôn sạch; token MỚI (nếu đăng ký tự đăng
+    // nhập) do site-bridge phát hiện để auto-add acc.
+    const cleanSession = async () => {
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); sessionStorage.clear(); } catch {} } });
+      } catch { /* Không xoá được token vẫn thử điều hướng /register. */ }
+    };
+    const currentTabUrl = async () => { try { return (await chrome.tabs.get(tab.id)).url || ''; } catch { return ''; } };
+    await cleanSession();
+    await chrome.tabs.update(tab.id, { url: SITE_ORIGIN + '/register' });
+    await waitForTabComplete(tab.id);
+    // Site có thể redirect lại nếu còn session/cookie; lặp tối đa 2 lần để chắc chắn đứng trên /register.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const url = await currentTabUrl();
+      if (url.includes('/register') && !url.includes('/login')) break;
+      await cleanSession();
+      await chrome.tabs.update(tab.id, { url: SITE_ORIGIN + '/register' });
+      await waitForTabComplete(tab.id);
+    }
+    const finalUrl = await currentTabUrl();
+    if (!(finalUrl.includes('/register') && !finalUrl.includes('/login'))) {
+      registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'register-tab-unavailable' };
+      await publish();
+      return;
+    }
+    // Gửi thông tin cho content-script điền form. Mật khẩu chỉ đi qua message
+    // trong bộ nhớ, KHÔNG ghi vào storage/snapshot/log nào. Thử lại vài lần vì
+    // content-script (document_idle) có thể chưa đăng ký listener ngay sau reload.
+    let delivered = false;
+    for (let attempt = 0; attempt < 10 && !delivered; attempt++) {
+      try {
+        await chrome.tabs.sendMessage(tab.id, { type: 'register:start', email, password, invite: invite || '' }, { frameId: 0 });
+        delivered = true;
+      } catch {
+        if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+    if (!delivered) registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'helper-unavailable' };
+    else registerProgress = { code: 'opened', at: Date.now(), hasSession: false };
     await publish();
   }
 
@@ -1078,6 +1156,10 @@ importScripts('insights.js');
         await store(async () => { insights.history = []; await chrome.storage.local.set({ [INSIGHTS_KEY]: insights }); });
         await publish(); break;
       case 'account:add': await addAccount(); break;
+      case 'account:register':
+        if (typeof message.email !== 'string' || typeof message.password !== 'string') fail('INVALID_MESSAGE');
+        await registerAccount(message.email, message.password, message.invite);
+        break;
       case 'account:manual':
         if (typeof message.token !== 'string') fail('NO_TOKEN');
         await manualAccount(message.token); break;
@@ -1126,6 +1208,11 @@ importScripts('insights.js');
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'state:changed') return false;
+    if (message?.type === 'register:progress') {
+      registerProgress = { code: message.code, at: Date.now(), hasSession: message.hasSession === true };
+      void publish();
+      return false;
+    }
     if (message?.type === 'site:token-detected' && typeof message.token === 'string') {
       void autoDetectToken(message.token);
       return false;

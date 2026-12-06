@@ -13,9 +13,10 @@ assert.equal(manifest.version, packageJson.version, 'Package and extension versi
 assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'webRequest', 'scripting'], 'Keep requested permissions minimal');
 assert.deepEqual(manifest.host_permissions, ['https://xingchiapi.com/*'], 'Only the site API is needed');
 assert.equal(manifest.background.service_worker, 'service-worker.js');
-assert.deepEqual(manifest.content_scripts, [{
-  matches: ['https://xingchiapi.com/*'], js: ['site-bridge.js'], run_at: 'document_idle',
-}]);
+assert.deepEqual(manifest.content_scripts, [
+  { matches: ['https://xingchiapi.com/*'], js: ['site-bridge.js'], run_at: 'document_idle' },
+  { matches: ['https://xingchiapi.com/register*'], js: ['register-helper.js'], run_at: 'document_idle' },
+]);
 assert.equal(manifest.action.default_popup, 'popup.html');
 assert.deepEqual(manifest.optional_permissions, ['notifications']);
 assert.equal(manifest.icons['128'], 'icon-128.png');

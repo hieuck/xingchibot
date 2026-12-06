@@ -8,6 +8,7 @@
     count: byId('account-count'), enabledCount: byId('enabled-count'),
     add: byId('add-account'), capture: byId('capture-account'), retry: byId('retry'),
     manualForm: byId('manual-form'), manualToken: byId('manual-token'), manualSubmit: byId('manual-submit'),
+    registerForm: byId('register-form'), registerEmail: byId('register-email'), registerPassword: byId('register-password'), registerInvite: byId('register-invite'), registerSubmit: byId('register-submit'), registerStatus: byId('register-status'),
     candidate: byId('candidate-panel'), candidateTitle: byId('candidate-title'),
     candidateId: byId('candidate-id'), candidateEmail: byId('candidate-email'),
     candidateLabel: byId('candidate-label'), candidateForm: byId('candidate-form'),
@@ -57,7 +58,23 @@
     IDENTITY_MISMATCH: 'ID tài khoản đã thay đổi. Hãy xác minh lại trước khi tiếp tục.',
     RATE_LIMITED: 'Xingchi đang giới hạn yêu cầu. Hãy thử lại sau.',
     CHECKIN_ALREADY_CLAIMED: 'Tài khoản đã nhận điểm danh hôm nay.',
+    INVALID_REGISTER: 'Thông tin đăng ký chưa hợp lệ. Email phải hợp lệ và mật khẩu tối thiểu 6 ký tự.',
   };
+
+  const registerStatusText = {
+    opened: 'Đã mở trang đăng ký và điền sẵn thông tin. Hãy giải CAPTCHA bên cạnh — script sẽ tự bấm Đăng ký khi xong.',
+    filled: 'Đã điền form. Giải CAPTCHA (Turnstile) rồi script tự bấm Đăng ký.',
+    submitted: 'Đã bấm Đăng ký. Đang chờ site tạo phiên đăng nhập…',
+    success: 'Đăng ký thành công và đã tự kết nối tài khoản.',
+    'no-session': 'Đã gửi đăng ký nhưng chưa có phiên đăng nhập tự động. Kiểm tra hộp thư để xác minh, sau đó đăng nhập và thêm tài khoản như bình thường.',
+    'captcha-timeout': 'Quá chờ CAPTCHA. Vẫn còn form trên trang — hãy giải CAPTCHA rồi bấm Đăng ký thủ công nếu cần.',
+    'no-submit': 'Không tìm thấy nút Đăng ký để bấm. Kiểm tra trang đăng ký.',
+    error: 'Đăng ký gặp lỗi. Mở lại trang đăng ký và thử lại.',
+  };
+  function registerStatusMessage(progress) {
+    if (!progress || !progress.code) return '';
+    return registerStatusText[progress.code] || ('Trạng thái đăng ký: ' + progress.code);
+  }
 
   function text(value, fallback = '—') {
     return typeof value === 'string' && value.trim() ? value.trim().slice(0, 160) : fallback;
@@ -447,6 +464,10 @@
     ui.capture.disabled = !connected || globalBusy;
     ui.manualToken.disabled = !connected || globalBusy;
     ui.manualSubmit.disabled = !connected || globalBusy;
+    ui.registerEmail.disabled = !connected || globalBusy;
+    ui.registerPassword.disabled = !connected || globalBusy;
+    ui.registerInvite.disabled = !connected || globalBusy;
+    ui.registerSubmit.disabled = !connected || globalBusy;
     ui.start.disabled = !connected || globalBusy || running || runnable.length === 0;
     ui.stop.disabled = !connected || pendingActions.has('stop') || !running || stopping;
     ui.queueBadge.textContent = running ? stopping ? 'Đang dừng' : 'Đang chạy' : 'Đang nghỉ';
@@ -461,6 +482,11 @@
           : currentManual ? `Đang xử lý ${text(currentManual.label, `ID ${currentManual.accountId}`)}.` : 'Đang xử lý tài khoản.'
       : `${integer.format(runnable.length)} tài khoản bật điểm danh và/hoặc spin, có phiên đăng nhập. Chỉ điểm danh khi chưa nhận, spin bằng vé sẵn có rồi tự chuyển tài khoản; bỏ qua tài khoản hết phiên.`;
     renderCandidate();
+    if (ui.registerStatus) {
+      const message = registerStatusMessage(state.register);
+      ui.registerStatus.textContent = message;
+      ui.registerStatus.hidden = !message;
+    }
   }
 
   async function loadCollapsedState() {
@@ -488,6 +514,29 @@
     void act('account:manual', { token }, 'Đã xác minh token. Kiểm tra ID và email trước khi xác nhận thêm.');
   });
   ui.manualToken.addEventListener('input', () => ui.manualToken.setCustomValidity(''));
+  ui.registerForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const email = ui.registerEmail.value.trim();
+    const password = ui.registerPassword.value;
+    const invite = ui.registerInvite.value.trim();
+    ui.registerEmail.setCustomValidity('');
+    ui.registerPassword.setCustomValidity('');
+    if (!email || !password) {
+      if (!email) { ui.registerEmail.setCustomValidity('Nhập email để đăng ký.'); ui.registerEmail.reportValidity(); }
+      if (!password) { ui.registerPassword.setCustomValidity('Nhập mật khẩu (tối thiểu 6 ký tự).'); ui.registerPassword.reportValidity(); }
+      return;
+    }
+    if (password.length < 6) {
+      ui.registerPassword.setCustomValidity('Mật khẩu tối thiểu 6 ký tự.');
+      ui.registerPassword.reportValidity();
+      return;
+    }
+    // Xoá mật khẩu khỏi form ngay sau khi gửi; nó chỉ tồn tại trong message tới service-worker.
+    ui.registerPassword.value = '';
+    void act('account:register', { email, password, invite }, 'Đã mở trang đăng ký và điền sẵn. Hãy giải CAPTCHA; script sẽ tự bấm Đăng ký.');
+  });
+  ui.registerEmail.addEventListener('input', () => ui.registerEmail.setCustomValidity(''));
+  ui.registerPassword.addEventListener('input', () => ui.registerPassword.setCustomValidity(''));
   ui.candidateForm.addEventListener('submit', (event) => {
     event.preventDefault();
     const label = ui.candidateLabel.value.trim();

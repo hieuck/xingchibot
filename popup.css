@@ -77,9 +77,9 @@ main { display: grid; gap: 20px; padding: 20px; }
 .identity-grid { display: grid; gap: 8px; }
 dt { color: var(--muted); font-size: 12px; }
 dd { margin: 2px 0 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-#candidate-form, #manual-form { display: grid; gap: 8px; }
-#candidate-form > label, #manual-form > label { font-size: 13px; font-weight: 600; }
-input[type="text"], input[type="password"] { width: 100%; min-height: 44px; border: 1px solid var(--muted); border-radius: 8px; padding: 10px 12px; background: var(--background); color: var(--ink); }
+#candidate-form, #manual-form, #register-form { display: grid; gap: 8px; }
+#candidate-form > label, #manual-form > label, #register-form > label { font-size: 13px; font-weight: 600; }
+input[type="text"], input[type="email"], input[type="password"] { width: 100%; min-height: 44px; border: 1px solid var(--muted); border-radius: 8px; padding: 10px 12px; background: var(--background); color: var(--ink); }
 .manual-entry { border-top: 1px solid var(--line); padding-top: 4px; }
 .manual-entry > summary { display: list-item; min-height: 44px; padding-block: 12px; color: var(--muted); cursor: pointer; font-size: 12px; }
 #manual-token:disabled { opacity: .55; }
