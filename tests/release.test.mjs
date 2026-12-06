@@ -22,7 +22,7 @@ test('release includes every dashboard, worker dependency and notification icon'
 test('notification permission is optional and the release remains a restricted MV3 extension', () => {
   assert.equal(manifest.version, '0.3.0');
   assert.deepEqual(manifest.optional_permissions, ['notifications']);
-  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'webRequest']);
+  assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'webRequest', 'scripting']);
   assert.deepEqual(manifest.host_permissions, ['https://xingchiapi.com/*']);
   assert.equal(manifest.icons['128'], 'icon-128.png');
 });

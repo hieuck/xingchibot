@@ -4,7 +4,7 @@
   "version": "0.3.0",
   "description": "Quản lý nhiều tài khoản, tự điểm danh và spin vé sự kiện XingchiAPI.",
   "minimum_chrome_version": "102",
-  "permissions": ["storage", "alarms", "webRequest"],
+  "permissions": ["storage", "alarms", "webRequest", "scripting"],
   "optional_permissions": ["notifications"],
   "icons": { "128": "icon-128.png" },
   "host_permissions": ["https://xingchiapi.com/*"],

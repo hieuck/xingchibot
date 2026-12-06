@@ -10,7 +10,7 @@ const packageJson = JSON.parse(await readFile(new URL('../package.json', import.
 assert.equal(manifest.manifest_version, 3, 'Manifest must be MV3');
 assert.match(manifest.version, /^\d+\.\d+\.\d+$/, 'Manifest version must use semantic versioning');
 assert.equal(manifest.version, packageJson.version, 'Package and extension versions must match');
-assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'webRequest'], 'Keep requested permissions minimal');
+assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'webRequest', 'scripting'], 'Keep requested permissions minimal');
 assert.deepEqual(manifest.host_permissions, ['https://xingchiapi.com/*'], 'Only the site API is needed');
 assert.equal(manifest.background.service_worker, 'service-worker.js');
 assert.deepEqual(manifest.content_scripts, [{

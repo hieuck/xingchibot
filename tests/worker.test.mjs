@@ -19,7 +19,9 @@ const deferred = () => {
 
 function event() {
   const listeners = [];
-  return { listeners, addListener: (listener) => listeners.push(listener) };
+  const calls = [];
+  const emit = (...args) => { calls.push(args); return Promise.resolve(); };
+  return { listeners, calls, emit, addListener: (listener) => listeners.push(listener) };
 }
 
 function storageArea(initial = {}) {
@@ -161,7 +163,7 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     });
   }
   async function state() { const result = await send({ type: 'state:get' }); assert.equal(result.ok, true); return result.state; }
-  async function add(id, token = `synthetic-token-${id}`, label) {
+  async function add(id, token = `synthetic-token-${id}`, label, enabled = false) {
     profiles.set(token, { id, username: `Synthetic ${id}`, email: `synthetic-${id}@example.invalid`, balance: 10, token: 'server-echo-secret' });
     assert.equal((await send({ type: 'account:add' })).ok, true);
     const tab = [...tabs.values()].at(-1);
@@ -171,6 +173,10 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     assert.equal(capture.ok, true);
     assert.equal(capture.state.pending.accountId, String(id));
     assert.equal((await send({ type: 'account:confirm', accountId: String(id), label })).ok, true);
+    if (!enabled) {
+      await send({ type: 'account:toggle', accountId: String(id), enabled: false });
+      await send({ type: 'account:automation', accountId: String(id), spinEnabled: false, resetTimezone: 'Asia/Shanghai' });
+    }
     return { id: String(id), token, tab };
   }
   async function enable(id) { assert.equal((await send({ type: 'account:toggle', accountId: String(id), enabled: true })).ok, true); }
@@ -191,15 +197,15 @@ function response(data, status = 200) {
   return { ok: status >= 200 && status < 300, status, async json() { return { code: status === 200 ? 0 : status, data }; } };
 }
 
-test('account capture verifies identity, defaults to opt-out and confines credentials to the extension token store', async () => {
+test('account capture verifies identity, defaults to opt-in and confines credentials to the extension token store', async () => {
   const h = await harness();
-  const account = await h.add(101);
+  const account = await h.add(101, undefined, undefined, true);
   const state = await h.state();
   assert.equal(state.accounts[0].accountId, '101');
-  assert.equal(state.accounts[0].enabled, false);
+  assert.equal(state.accounts[0].enabled, true);
   assert.equal(state.accounts[0].identity.id, '101');
   assert.equal(h.requests.filter((request) => request.path === '/user/profile').length, 2);
-  assert.equal(h.alarms.size, 0);
+  assert.equal(h.alarms.size, 1);
   assert.ok(h.chrome.storage.session.levels.some((level) => level.accessLevel === 'TRUSTED_CONTEXTS'));
   assert.equal(h.chrome.storage.local.data[tokenKey('101')], account.token);
   assert.ok(!JSON.stringify([state, h.broadcasts, withoutTokens(h.chrome.storage.local.data), h.chrome.storage.local.writes.map(withoutTokens), h.logs]).includes(account.token));
@@ -228,7 +234,7 @@ test('missing session storage protection prevents account setup', async () => {
 
 test('confirmation stores a display label separately from the verified id and duplicate ids reconnect in place', async () => {
   const h = await harness();
-  await h.add(102);
+  await h.add(102, undefined, undefined, true);
   await h.send({ type: 'account:add' });
   const tab = [...h.tabs.values()].at(-1);
   tab.token = 'synthetic-reauth-102';
@@ -238,7 +244,7 @@ test('confirmation stores a display label separately from the verified id and du
   assert.equal(result.state.accounts.length, 1);
   assert.equal(result.state.accounts[0].label, 'Work account');
   assert.equal(result.state.accounts[0].identity.id, '102');
-  assert.equal(result.state.accounts[0].enabled, false);
+  assert.equal(result.state.accounts[0].enabled, true);
   assert.equal(h.chrome.storage.local.data[tokenKey('102')], 'synthetic-reauth-102');
   assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes('synthetic-reauth-102'));
 });
@@ -349,8 +355,8 @@ test('two account ids stay isolated when the website switches account during a r
       await gate.promise;
     }
   } });
-  const first = await h.add(301);
-  const second = await h.add(302);
+  const first = await h.add(301, undefined, undefined, false);
+  const second = await h.add(302, undefined, undefined, false);
   await h.enable(first.id); await h.enable(second.id);
   h.requests.length = 0;
   hold = true;
@@ -833,9 +839,9 @@ test('an explicit checkin reset timestamp overrides the timezone fallback and st
   assert.equal(h.requests.filter((r) => r.method === 'POST').length, 1);
 });
 
-test('automation options validate input, persist by account and default spins to disabled', async () => {
-  const h = await harness(); await h.add(1303);
-  assert.equal((await h.state()).accounts[0].spinEnabled, false);
+test('automation options validate input, persist by account and default spins to enabled', async () => {
+  const h = await harness(); await h.add(1303, undefined, undefined, true);
+  assert.equal((await h.state()).accounts[0].spinEnabled, true);
   for (const fields of [{ spinEnabled: 'true' }, { resetTimezone: 'Unknown/Zone' }, {}]) {
     assert.equal((await h.send({ type: 'account:automation', accountId: '1303', ...fields })).ok, false);
   }
@@ -1018,8 +1024,8 @@ test('manual token import verifies the server identity and still requires explic
   assert.equal((await h.send({ type: 'account:confirm', accountId: '1402', label: 'Wrong ID' })).ok, false);
   const result = await h.send({ type: 'account:confirm', accountId: '1401', label: 'Manual account' });
   assert.equal(result.ok, true);
-  assert.equal(result.state.accounts[0].enabled, false);
-  assert.equal(result.state.accounts[0].spinEnabled, false);
+  assert.equal(result.state.accounts[0].enabled, true);
+  assert.equal(result.state.accounts[0].spinEnabled, true);
   assert.equal(result.state.accounts[0].resetTimezone, 'Asia/Shanghai');
   assert.equal(h.requests.filter((r) => r.path === '/user/profile').length, 2);
   assert.ok(!JSON.stringify([candidate, result, h.broadcasts, withoutTokens(h.chrome.storage.local.data), h.logs]).includes(token));
@@ -1231,20 +1237,23 @@ test('website senders cannot control the queue or retrieve account state', async
 test('the site bridge reads only auth_token on an explicit trusted capture and never writes or touches DOM', async () => {
   let source;
   try { source = await readFile(bridgePath, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; source = ''; }
-  const onMessage = event(); const reads = []; const responses = [];
+  const onMessage = event(); const sendMessage = event(); const reads = []; const responses = [];
   const context = vm.createContext({
-    chrome: { runtime: { id: 'synthetic-extension', getURL: (path) => `chrome-extension://synthetic-extension/${path}`, onMessage } },
+    chrome: { runtime: { id: 'synthetic-extension', getURL: (path) => `chrome-extension://synthetic-extension/${path}`, onMessage, sendMessage: sendMessage.emit } },
     location: { origin: 'https://xingchiapi.com' },
     localStorage: { getItem(key) { reads.push(key); return 'synthetic-bridge-token'; }, setItem() { assert.fail('No site writes'); } },
   });
   vm.runInContext(source, context, { filename: 'site-bridge.js' });
-  assert.equal(reads.length, 0);
+  assert.equal(reads.length, 1, 'Auto-detect checks token once on load');
+  assert.equal(sendMessage.calls.length, 1, 'Auto-detect sends token once');
+  assert.equal(sendMessage.calls[0][0].type, 'site:token-detected');
+  reads.length = 0; sendMessage.calls.length = 0;
   assert.equal(typeof onMessage.listeners[0], 'function', 'Bridge must listen for explicit capture');
   const listener = onMessage.listeners[0];
   listener({ type: 'state:get' }, { id: 'synthetic-extension' }, (result) => responses.push(result));
   listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'external-extension' }, (result) => responses.push(result));
   listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'synthetic-extension', url: 'chrome-extension://synthetic-extension/popup.html' }, (result) => responses.push(result));
-  assert.equal(reads.length, 0);
+  assert.equal(reads.length, 0, 'Manual capture only reads on explicit trusted request');
   listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'synthetic-extension', url: 'chrome-extension://synthetic-extension/service-worker.js' }, (result) => responses.push(result));
   assert.deepEqual(reads, ['auth_token']);
   assert.equal(responses.at(-1).token, 'synthetic-bridge-token');

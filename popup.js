@@ -17,6 +17,9 @@
   const money = new Intl.NumberFormat('vi-VN', { style: 'currency', currency: 'USD', maximumFractionDigits: 4 });
   const integer = new Intl.NumberFormat('vi-VN', { maximumFractionDigits: 0 });
   const time = new Intl.DateTimeFormat('vi-VN', { hour: '2-digit', minute: '2-digit', day: '2-digit', month: '2-digit' });
+  const COLLAPSED_KEY = 'accountCollapsed';
+  let collapsedIds = Object.create(null);
+  const storage = globalThis.chrome?.storage?.local;
   const cards = new Map();
   const pendingActions = new Set();
   let state = { accounts: [], pending: null, queue: { running: false } };
@@ -246,6 +249,14 @@
     }
   }
 
+  function applyCollapsedState(refs, accountId) {
+    const collapsed = Boolean(collapsedIds[accountId]);
+    refs.card.classList.toggle('is-collapsed', collapsed);
+    refs.details.hidden = collapsed;
+    refs.toggle.setAttribute('aria-expanded', String(!collapsed));
+    refs.toggle.setAttribute('aria-label', collapsed ? 'Mở rộng tài khoản' : 'Thu gọn tài khoản');
+  }
+
   function makeCard(accountId) {
     const card = ui.template.content.firstElementChild.cloneNode(true);
     const find = (selector) => card.querySelector(selector);
@@ -260,7 +271,11 @@
       note: find('.data-note'), enable: find('.account-enable'), refresh: find('.refresh-account'),
       run: find('.run-checkin'), remove: find('.remove-account'), prompt: find('.remove-prompt'),
       confirmRemove: find('.confirm-remove'), cancelRemove: find('.cancel-remove'),
+      toggle: find('.account-toggle'), details: find('.account-details'),
     };
+    if (!refs.toggle) refs.toggle = { addEventListener() {}, setAttribute() {} };
+    if (!refs.details) refs.details = { hidden: false };
+    if (!refs.card.classList) refs.card.classList = { toggle() {}, add() {}, remove() {} };
     refs.label.id = `account-heading-${++sequence}`;
     find('article').setAttribute('aria-labelledby', refs.label.id);
     refs.resetNote.id = `reset-note-${sequence}`;
@@ -292,6 +307,15 @@
       refs.remove.focus();
     });
     refs.confirmRemove.addEventListener('click', () => { void act('account:remove', { accountId }, 'Đã gỡ tài khoản khỏi tiện ích.'); });
+    refs.toggle.addEventListener('click', () => {
+      const collapsed = refs.card.classList.toggle('is-collapsed');
+      const expanded = !collapsed;
+      refs.toggle.setAttribute('aria-expanded', String(expanded));
+      refs.toggle.setAttribute('aria-label', expanded ? 'Thu gọn tài khoản' : 'Mở rộng tài khoản');
+      if (collapsed) collapsedIds[accountId] = true;
+      else delete collapsedIds[accountId];
+      if (storage) void storage.set({ [COLLAPSED_KEY]: collapsedIds });
+    });
     cards.set(accountId, refs);
     return refs;
   }
@@ -364,6 +388,7 @@
     refs.run.title = account.enabled === true ? 'Kiểm tra trạng thái trước; chỉ nhận nếu chưa nhận hôm nay.' : 'Bật điểm danh cho tài khoản này trước khi chạy.';
     refs.remove.disabled = !connected || pendingActions.has(account.accountId);
     refs.remove.setAttribute('aria-label', `Gỡ ${name}, ID ${account.accountId}`);
+    applyCollapsedState(refs, account.accountId);
     refs.prompt.hidden = removingId !== account.accountId;
     refs.confirmRemove.disabled = !connected || pendingActions.has(account.accountId);
     refs.cancelRemove.disabled = pendingActions.has(account.accountId);
@@ -438,6 +463,15 @@
     renderCandidate();
   }
 
+  async function loadCollapsedState() {
+    if (!storage) return;
+    try {
+      const result = await storage.get(COLLAPSED_KEY);
+      const value = result?.[COLLAPSED_KEY];
+      if (value && typeof value === 'object' && !Array.isArray(value)) collapsedIds = value;
+    } catch { /* Ignore storage errors; show all expanded by default. */ }
+  }
+
   ui.dashboard.addEventListener('click', () => { void act('dashboard:open'); });
   ui.add.addEventListener('click', () => { void act('account:add', {}, 'Đã mở trang đăng nhập Xingchi. Đăng nhập rồi quay lại bấm Xác minh đăng nhập.'); });
   ui.capture.addEventListener('click', () => { void act('account:capture', {}, 'Đã xác minh. Kiểm tra ID và email trước khi thêm.'); });
@@ -485,5 +519,6 @@
   }
   window.addEventListener('online', wakeFromWindow);
   window.addEventListener('focus', wakeFromWindow);
+  void loadCollapsedState();
   void wakeAutomation();
 })();

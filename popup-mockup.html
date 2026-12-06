@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>Xingchi · Tài khoản (Mockup)</title>
+    <link rel="stylesheet" href="popup.css">
+    <style>
+      /* Mock data visible */
+      #loading, #connection-error, #empty { display: none !important; }
+      #accounts { display: block !important; }
+      /* Show account 1 collapsed to demonstrate the toggle */
+      .account-card:nth-of-type(1) .account-details { display: none; }
+      .account-card:nth-of-type(1) .account-toggle svg { transform: rotate(180deg); }
+    </style>
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="brand-mark" aria-hidden="true">X</div>
+      <div>
+        <h1>Xingchi</h1>
+        <p class="muted">Tài khoản, điểm danh & spin</p>
+      </div>
+      <span id="account-count" class="count">3 tài khoản</span>
+    </header>
+
+    <main>
+      <div id="feedback" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+
+      <button id="open-dashboard" class="button full-width" type="button">Bảng tổng hợp · Nhật ký & cảnh báo</button>
+
+      <section class="connect-panel" aria-labelledby="connect-title">
+        <h2 id="connect-title">Kết nối tài khoản</h2>
+        <p class="muted">Đăng nhập trên trang Xingchi, rồi quay lại đây để xác minh tài khoản.</p>
+        <div class="button-row">
+          <button id="add-account" class="button primary" type="button">Thêm tài khoản</button>
+          <button id="capture-account" class="button" type="button">Xác minh đăng nhập</button>
+        </div>
+        <p class="hint">Mỗi lần thêm, kiểm tra đúng ID và email trước khi xác nhận.</p>
+      </section>
+
+      <section aria-labelledby="accounts-title">
+        <div class="section-heading">
+          <h2 id="accounts-title" tabindex="-1">Tài khoản của bạn</h2>
+          <span id="enabled-count" class="muted">3 bật tự động</span>
+        </div>
+        <ul id="accounts" class="account-list" aria-label="Danh sách tài khoản">
+          <!-- Account 1: collapsed (thu gọn) -->
+          <li class="account-card is-collapsed">
+            <article>
+              <div class="account-heading">
+                <div class="account-identity">
+                  <h3 class="account-label">Tài khoản chính</h3>
+                  <p class="account-email muted">user1@example.com</p>
+                  <p class="account-id hint">ID: 12345</p>
+                </div>
+                <div class="account-heading-actions">
+                  <span class="login-status badge">Đã kết nối</span>
+                  <button class="account-toggle" type="button" aria-expanded="false" aria-label="Mở rộng tài khoản">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5L6 8L10 11"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="checkin-line">
+                <span class="checkin-status">✓ Đã điểm danh hôm nay</span>
+                <span class="updated-at hint">2 phút trước</span>
+              </div>
+              <p class="spin-status hint">Đã spin 3 vé · Nhận được 150₫</p>
+              <div class="account-details">
+                <dl class="metrics">
+                  <div><dt>Số dư</dt><dd class="balance">1,250₫</dd></div>
+                  <div><dt>Chi phí hôm nay</dt><dd class="cost">45₫</dd></div>
+                  <div><dt>Số dư riêng</dt><dd class="dedicated">500₫</dd></div>
+                  <div><dt>Quota hoàn hôm nay</dt><dd class="quota">200₫</dd></div>
+                  <div><dt>Vé quay</dt><dd class="spins">0</dd></div>
+                  <div><dt>Hộp quà</dt><dd class="boxes">1</dd></div>
+                </dl>
+                <label class="enable-control"><input class="account-enable" type="checkbox" checked><span>Tự điểm danh hằng ngày</span></label>
+                <label class="enable-control"><input class="account-spin-enable" type="checkbox" checked><span>Tự spin khi có vé</span></label>
+                <label class="reset-control"><span>Mốc đổi ngày</span>
+                  <select class="reset-timezone">
+                    <option value="Asia/Shanghai" selected>00:00 Shanghai (UTC+8 · 23:00 VN)</option>
+                    <option value="Asia/Ho_Chi_Minh">00:00 Việt Nam (UTC+7)</option>
+                    <option value="UTC">00:00 UTC</option>
+                  </select>
+                </label>
+                <p class="reset-note hint">Điểm danh ưu tiên mốc đổi ngày máy chủ cung cấp, nếu có.</p>
+                <div class="account-actions">
+                  <button class="refresh-account button" type="button">Làm mới</button>
+                  <button class="run-checkin button" type="button">Kiểm tra & điểm danh</button>
+                  <button class="remove-account button quiet-danger" type="button">Gỡ</button>
+                </div>
+              </div>
+            </article>
+          </li>
+
+          <!-- Account 2: expanded -->
+          <li class="account-card">
+            <article>
+              <div class="account-heading">
+                <div class="account-identity">
+                  <h3 class="account-label">Tài khoản phụ 1</h3>
+                  <p class="account-email muted">user2@example.com</p>
+                  <p class="account-id hint">ID: 67890</p>
+                </div>
+                <div class="account-heading-actions">
+                  <span class="login-status badge">Đã kết nối</span>
+                  <button class="account-toggle" type="button" aria-expanded="true" aria-label="Thu gọn tài khoản">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5L6 8L10 11"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="checkin-line">
+                <span class="checkin-status">✓ Đã điểm danh hôm nay</span>
+                <span class="updated-at hint">5 phút trước</span>
+              </div>
+              <p class="spin-status hint">Đã spin 2 vé · Nhận được 100₫</p>
+              <div class="account-details">
+                <dl class="metrics">
+                  <div><dt>Số dư</dt><dd class="balance">890₫</dd></div>
+                  <div><dt>Chi phí hôm nay</dt><dd class="cost">30₫</dd></div>
+                  <div><dt>Số dư riêng</dt><dd class="dedicated">300₫</dd></div>
+                  <div><dt>Quota hoàn hôm nay</dt><dd class="quota">150₫</dd></div>
+                  <div><dt>Vé quay</dt><dd class="spins">1</dd></div>
+                  <div><dt>Hộp quà</dt><dd class="boxes">0</dd></div>
+                </dl>
+                <label class="enable-control"><input class="account-enable" type="checkbox" checked><span>Tự điểm danh hằng ngày</span></label>
+                <label class="enable-control"><input class="account-spin-enable" type="checkbox" checked><span>Tự spin khi có vé</span></label>
+                <label class="reset-control"><span>Mốc đổi ngày</span>
+                  <select class="reset-timezone">
+                    <option value="Asia/Shanghai" selected>00:00 Shanghai (UTC+8 · 23:00 VN)</option>
+                    <option value="Asia/Ho_Chi_Minh">00:00 Việt Nam (UTC+7)</option>
+                    <option value="UTC">00:00 UTC</option>
+                  </select>
+                </label>
+                <p class="reset-note hint">Điểm danh ưu tiên mốc đổi ngày máy chủ cung cấp, nếu có.</p>
+                <div class="account-actions">
+                  <button class="refresh-account button" type="button">Làm mới</button>
+                  <button class="run-checkin button" type="button">Kiểm tra & điểm danh</button>
+                  <button class="remove-account button quiet-danger" type="button">Gỡ</button>
+                </div>
+              </div>
+            </article>
+          </li>
+
+          <!-- Account 3: expanded -->
+          <li class="account-card">
+            <article>
+              <div class="account-heading">
+                <div class="account-identity">
+                  <h3 class="account-label">Tài khoản phụ 2</h3>
+                  <p class="account-email muted">user3@example.com</p>
+                  <p class="account-id hint">ID: 11223</p>
+                </div>
+                <div class="account-heading-actions">
+                  <span class="login-status badge">Đã kết nối</span>
+                  <button class="account-toggle" type="button" aria-expanded="true" aria-label="Thu gọn tài khoản">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 5L6 8L10 11"/></svg>
+                  </button>
+                </div>
+              </div>
+              <div class="checkin-line">
+                <span class="checkin-status">Chưa điểm danh</span>
+                <span class="updated-at hint">10 phút trước</span>
+              </div>
+              <p class="spin-status hint">Có 5 vé chưa spin</p>
+              <div class="account-details">
+                <dl class="metrics">
+                  <div><dt>Số dư</dt><dd class="balance">2,100₫</dd></div>
+                  <div><dt>Chi phí hôm nay</dt><dd class="cost">20₫</dd></div>
+                  <div><dt>Số dư riêng</dt><dd class="dedicated">800₫</dd></div>
+                  <div><dt>Quota hoàn hôm nay</dt><dd class="quota">300₫</dd></div>
+                  <div><dt>Vé quay</dt><dd class="spins">5</dd></div>
+                  <div><dt>Hộp quà</dt><dd class="boxes">2</dd></div>
+                </dl>
+                <label class="enable-control"><input class="account-enable" type="checkbox" checked><span>Tự điểm danh hằng ngày</span></label>
+                <label class="enable-control"><input class="account-spin-enable" type="checkbox" checked><span>Tự spin khi có vé</span></label>
+                <label class="reset-control"><span>Mốc đổi ngày</span>
+                  <select class="reset-timezone">
+                    <option value="Asia/Shanghai" selected>00:00 Shanghai (UTC+8 · 23:00 VN)</option>
+                    <option value="Asia/Ho_Chi_Minh">00:00 Việt Nam (UTC+7)</option>
+                    <option value="UTC">00:00 UTC</option>
+                  </select>
+                </label>
+                <p class="reset-note hint">Điểm danh ưu tiên mốc đổi ngày máy chủ cung cấp, nếu có.</p>
+                <div class="account-actions">
+                  <button class="refresh-account button" type="button">Làm mới</button>
+                  <button class="run-checkin button" type="button">Kiểm tra & điểm danh</button>
+                  <button class="remove-account button quiet-danger" type="button">Gỡ</button>
+                </div>
+              </div>
+            </article>
+          </li>
+        </ul>
+      </section>
+
+      <section class="queue-panel" aria-labelledby="queue-title">
+        <div class="section-heading">
+          <h2 id="queue-title">Điểm danh & spin lần lượt</h2>
+          <span id="queue-badge" class="badge">Đang chạy</span>
+        </div>
+        <p id="queue-status" class="muted" role="status" aria-live="polite" aria-atomic="true">Đang xử lý tài khoản 2/3...</p>
+        <div class="button-row">
+          <button id="start-all" class="button primary" type="button" disabled>Bắt đầu tất cả</button>
+          <button id="stop-queue" class="button" type="button">Dừng hàng đợi</button>
+        </div>
+        <p class="hint">Dừng ngăn lượt chưa gửi. Yêu cầu đang gửi có thể bị hủy; nếu kết quả chưa rõ, kiểm tra trạng thái và lịch sử quay trước khi tiếp tục.</p>
+      </section>
+    </main>
+
+    <footer>
+      <p>Tự động chạy khi đổi ngày hoặc có sự kiện trình duyệt, website hay popup. Điểm danh theo ngày reset, không tính 24 giờ từ lúc bật và không thăm dò mỗi giờ.</p>
+      <p>Sự kiện đẩy từ website không được đảm bảo. Vé nhận ở nơi khác được phát hiện khi có sự kiện nguồn hoặc trình duyệt tiếp theo.</p>
+      <p>Đóng/mở Chrome hoặc tải lại tiện ích không làm mất tài khoản. Chỉ cần kết nối lại khi Xingchi thu hồi hoặc hết hạn phiên.</p>
+      <p>Spin chỉ dùng vé sẵn có. Không mở hộp, mua vé, tiêu số dư, đổi mã hay thanh toán.</p>
+    </footer>
+  </body>
+</html>

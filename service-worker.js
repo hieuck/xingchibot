@@ -500,9 +500,73 @@ importScripts('insights.js');
   async function addAccount() {
     if (captureBusy || confirmationBusy) fail('BUSY');
     const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
-    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null };
+    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null, autoConfirm: true };
     await store(() => chrome.storage.session.set({ [PENDING_KEY]: pending }));
+    // Auto-logout để user có thể đăng nhập tài khoản mới
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } });
+    } catch { /* Ignore injection errors; user can manually logout if needed */ }
     await publish();
+  }
+
+  async function autoDetectToken(token) {
+    if (typeof token !== 'string' || !validToken(token)) return;
+    if (captureBusy || confirmationBusy) return;
+    // Prevent duplicate verification for the same token.
+    if ([...accounts.values()].some((account) => account.identity.username === token.slice(0, 32))) return;
+    if (pending?.identity && pending.identity.username === token.slice(0, 32)) return;
+    captureBusy = true;
+    try {
+      const identity = identityOf(await request('/user/profile', token), token);
+      const existing = accounts.get(identity.id);
+      if (existing) {
+        // Reconnect existing account with new token.
+        existing.revision = ++revisionSequence;
+        existing.controller?.abort();
+        existing.status = 'needs-login';
+        await writeToken(identity.id, token);
+        existing.status = 'ready';
+        existing.identity = identity;
+        await saveMetadata();
+        await recordActivity({ accountId: identity.id, action: 'connection', outcome: 'reconnected', source: 'auto-detect' });
+        await ensureAlarm(); await publish();
+      } else if (pending?.autoConfirm) {
+        // Auto-confirm in "add flow": directly add account without user confirmation
+        accounts.set(identity.id, {
+          accountId: identity.id, identity, label: text(identity.username, token).trim().slice(0, 80),
+          enabled: true, spinEnabled: true,
+          resetTimezone: DEFAULT_RESET_ZONE,
+          spinPending: null,
+          checkinPendingUntil: 0,
+          nextCheckinAt: null,
+          lastSpinResult: null,
+          automationNotBefore: 0,
+          revision: ++revisionSequence, status: 'ready', busy: false, controller: null, dashboard: null, usage: null,
+        });
+        await writeToken(identity.id, token);
+        await saveMetadata();
+        await recordActivity({ accountId: identity.id, action: 'connection', outcome: 'added', source: 'auto-confirm' });
+        pending = null;
+        await store(() => chrome.storage.session.remove(PENDING_KEY));
+        await ensureAlarm(); await publish();
+      } else {
+        // New account: set up pending confirmation with auto-detected token.
+        const candidate = { tabId: null, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: identity.id, identity };
+        pending = candidate;
+        await store(() => chrome.storage.session.set({ [PENDING_KEY]: { ...candidate, token } }));
+        await publish();
+      }
+    } catch (error) {
+      // Ignore verification errors; user can still manually add if needed.
+      if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') {
+        const accountId = [...accounts.values()].find((account) => account.status === 'ready')?.accountId;
+        if (accountId) {
+          const account = accounts.get(accountId);
+          account.status = error.code === 'LOGIN_EXPIRED' ? 'expired' : 'identity-mismatch';
+          await publish();
+        }
+      }
+    } finally { captureBusy = false; }
   }
 
   async function manualAccount(token) {
@@ -572,7 +636,7 @@ importScripts('insights.js');
       }
       accounts.set(accountId, {
         accountId, identity, label: text(label ?? previous?.label ?? identity.username, stored.token).trim().slice(0, 80),
-        enabled: previous?.enabled === true, spinEnabled: previous?.spinEnabled === true,
+        enabled: previous?.enabled ?? true, spinEnabled: previous?.spinEnabled ?? true,
         resetTimezone: Object.hasOwn(RESET_ZONES, previous?.resetTimezone) ? previous.resetTimezone : DEFAULT_RESET_ZONE,
         spinPending: restoreSpinPending(previous?.spinPending),
         checkinPendingUntil: Number.isFinite(previous?.checkinPendingUntil) ? previous.checkinPendingUntil : 0,
@@ -1039,6 +1103,10 @@ importScripts('insights.js');
 
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'state:changed') return false;
+    if (message?.type === 'site:token-detected' && typeof message.token === 'string') {
+      void autoDetectToken(message.token);
+      return false;
+    }
     handle(message, sender).then(sendResponse, (error) => {
       sendResponse({ ok: false, error: publicError(error), ...(trustedUI(sender) ? { state: snapshot() } : {}) });
     });

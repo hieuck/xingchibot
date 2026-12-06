@@ -128,7 +128,16 @@ function popup({ initial = baseState(), handle } = {}) {
       },
       onMessage: { addListener(listener) { runtimeListeners.push(listener); } },
     },
-    storage: new Proxy({}, { get() { throw new Error('Popup must not access credential storage'); } }),
+    storage: {
+      local: {
+        async get(keys) {
+          const key = typeof keys === 'string' ? keys : Array.isArray(keys) ? keys[0] : Object.keys(keys ?? {})[0];
+          if (key && String(key).startsWith('xingchi.token.')) throw new Error('Popup must not access credential storage');
+          return {};
+        },
+        async set() {},
+      },
+    },
   };
   const console = new Proxy({}, { get() { return () => { throw new Error('Popup must not log credential-bearing data'); }; } });
   const context = vm.createContext({ document, window, navigator: { onLine: true }, chrome, console, Intl, Date: Clock });

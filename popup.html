@@ -106,13 +106,21 @@
               <p class="account-email muted"></p>
               <p class="account-id hint"></p>
             </div>
-            <span class="login-status badge"></span>
+            <div class="account-heading-actions">
+              <span class="login-status badge"></span>
+              <button class="account-toggle" type="button" aria-expanded="true" aria-label="Thu gọn tài khoản">
+                <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10 5L6 8L10 11"/>
+                </svg>
+              </button>
+            </div>
           </div>
           <div class="checkin-line">
             <span class="checkin-status"></span>
             <span class="updated-at hint"></span>
           </div>
           <p class="spin-status hint" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></p>
+          <div class="account-details">
           <p class="account-error notice" hidden></p>
           <dl class="metrics">
             <div><dt>Số dư</dt><dd class="balance"></dd></div>
@@ -156,6 +164,7 @@
               <button class="confirm-remove button danger" type="button">Gỡ tài khoản</button>
               <button class="cancel-remove button" type="button">Giữ lại</button>
             </div>
+          </div>
           </div>
         </article>
       </li>

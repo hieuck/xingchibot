@@ -120,6 +120,13 @@ input[type="text"], input[type="password"] { width: 100%; min-height: 44px; bord
 .account-actions > .run-checkin { flex: 1; }
 .account-actions > .button { padding-inline: 10px; }
 .remove-prompt { display: grid; gap: 12px; margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line); }
+.account-heading-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.account-toggle { all: unset; display: inline-flex; align-items: center; justify-content: center; width: 28px; height: 28px; border-radius: 8px; color: var(--muted); cursor: pointer; flex-shrink: 0; }
+.account-toggle:hover { background: var(--subtle); color: var(--ink); }
+.account-toggle[aria-expanded="false"] svg { transform: rotate(180deg); }
+.account-toggle svg { transition: transform 0.15s ease; }
+.account-details[hidden] { display: none; }
+.account-card.is-collapsed .account-details { display: none; }
 .queue-panel { border-top: 1px solid var(--line); padding-top: 20px; }
 footer { display: grid; gap: 4px; padding: 0 20px 20px; color: var(--muted); font-size: 12px; }
 
