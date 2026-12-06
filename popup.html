@@ -13,13 +13,15 @@
       <div class="brand-mark" aria-hidden="true">X</div>
       <div>
         <h1>Xingchi</h1>
-        <p class="muted">Tài khoản & điểm danh</p>
+        <p class="muted">Tài khoản, điểm danh & spin</p>
       </div>
       <span id="account-count" class="count">— tài khoản</span>
     </header>
 
     <main>
       <div id="feedback" class="notice" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+
+      <button id="open-dashboard" class="button full-width" type="button" disabled>Bảng tổng hợp · Nhật ký & cảnh báo</button>
 
       <section class="connect-panel" aria-labelledby="connect-title">
         <h2 id="connect-title">Kết nối tài khoản</h2>
@@ -29,6 +31,15 @@
           <button id="capture-account" class="button" type="button" disabled>Xác minh đăng nhập</button>
         </div>
         <p class="hint">Mỗi lần thêm, kiểm tra đúng ID và email trước khi xác nhận.</p>
+        <details class="manual-entry">
+          <summary>Thêm bằng access token</summary>
+          <form id="manual-form" autocomplete="off">
+            <label id="manual-token-label" for="manual-token">Access token phiên Xingchi</label>
+            <input id="manual-token" name="access-token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="manual-token-hint" required disabled>
+            <p id="manual-token-hint" class="hint">Chỉ dán access token của phiên đăng nhập, không nhập mật khẩu. Token được lưu trong kho riêng của tiện ích để giữ kết nối sau khi khởi động lại Chrome. ID được máy chủ xác minh; kiểm tra ID trước khi xác nhận thêm.</p>
+            <button id="manual-submit" class="button full-width" type="submit" disabled>Xác minh token</button>
+          </form>
+        </details>
       </section>
 
       <section id="candidate-panel" class="candidate-panel" aria-labelledby="candidate-title" hidden>
@@ -44,13 +55,13 @@
           <p id="label-hint" class="hint">Tên giúp phân biệt tài khoản; ID đã xác minh là danh tính được liên kết.</p>
           <button id="confirm-account" class="button primary full-width" type="submit">Xác nhận thêm tài khoản</button>
         </form>
-        <p class="hint">Tài khoản mới chưa bật tự điểm danh. Muốn đổi tài khoản, đăng nhập lại rồi xác minh lần nữa.</p>
+        <p class="hint">Tài khoản mới chưa bật tự điểm danh hoặc spin. Muốn đổi tài khoản, đăng nhập lại rồi xác minh lần nữa.</p>
       </section>
 
       <section aria-labelledby="accounts-title">
         <div class="section-heading">
           <h2 id="accounts-title" tabindex="-1">Tài khoản của bạn</h2>
-          <span id="enabled-count" class="muted">— đã bật</span>
+          <span id="enabled-count" class="muted">— bật tự động</span>
         </div>
         <p id="loading" class="empty-state" role="status">Đang tải tài khoản…</p>
         <div id="connection-error" class="empty-state" hidden>
@@ -60,29 +71,30 @@
         </div>
         <div id="empty" class="empty-state" hidden>
           <h3>Chưa có tài khoản</h3>
-          <p class="muted">Thêm tài khoản đầu tiên để xem số dư và trạng thái điểm danh.</p>
+          <p class="muted">Thêm tài khoản đầu tiên để xem số dư, điểm danh và vé quay.</p>
         </div>
         <ul id="accounts" class="account-list" aria-label="Danh sách tài khoản" aria-busy="true"></ul>
       </section>
 
       <section class="queue-panel" aria-labelledby="queue-title">
         <div class="section-heading">
-          <h2 id="queue-title">Điểm danh lần lượt</h2>
+          <h2 id="queue-title">Điểm danh & spin lần lượt</h2>
           <span id="queue-badge" class="badge">Chưa chạy</span>
         </div>
-        <p id="queue-status" class="muted" role="status" aria-live="polite" aria-atomic="true">Chỉ chạy cho tài khoản bạn đã bật điểm danh.</p>
+        <p id="queue-status" class="muted" role="status" aria-live="polite" aria-atomic="true">Mỗi tài khoản điểm danh rồi spin theo lựa chọn, sau đó tự chuyển sang tài khoản tiếp theo.</p>
         <div class="button-row">
           <button id="start-all" class="button primary" type="button" disabled>Bắt đầu tất cả</button>
           <button id="stop-queue" class="button" type="button" disabled>Dừng hàng đợi</button>
         </div>
-        <p class="hint">Dừng ngăn lượt chưa gửi. Yêu cầu đang gửi có thể bị hủy; nếu trạng thái chưa rõ, hãy làm mới trước lần chạy tiếp theo.</p>
+        <p class="hint">Dừng ngăn lượt chưa gửi. Yêu cầu đang gửi có thể bị hủy; nếu kết quả chưa rõ, kiểm tra trạng thái và lịch sử quay trước khi tiếp tục.</p>
       </section>
     </main>
 
     <footer>
-      <p>Kiểm tra tự động mỗi 60 phút cho tài khoản đã bật.</p>
-      <p>Sau khi đóng Chrome hoặc tải lại tiện ích, bạn cần kết nối lại tài khoản.</p>
-      <p>Thông tin tổng quan chỉ đọc. Không tự quay thưởng, mở hộp, đổi mã hay thanh toán.</p>
+      <p>Tự động chạy khi đổi ngày hoặc có sự kiện trình duyệt, website hay popup. Điểm danh theo ngày reset, không tính 24 giờ từ lúc bật và không thăm dò mỗi giờ.</p>
+      <p>Sự kiện đẩy từ website không được đảm bảo. Vé nhận ở nơi khác được phát hiện khi có sự kiện nguồn hoặc trình duyệt tiếp theo.</p>
+      <p>Đóng/mở Chrome hoặc tải lại tiện ích không làm mất tài khoản. Chỉ cần kết nối lại khi Xingchi thu hồi hoặc hết hạn phiên.</p>
+      <p>Spin chỉ dùng vé sẵn có. Không mở hộp, mua vé, tiêu số dư, đổi mã hay thanh toán.</p>
     </footer>
 
     <template id="account-template">
@@ -100,6 +112,7 @@
             <span class="checkin-status"></span>
             <span class="updated-at hint"></span>
           </div>
+          <p class="spin-status hint" role="status" aria-live="polite" aria-atomic="true" tabindex="-1"></p>
           <p class="account-error notice" hidden></p>
           <dl class="metrics">
             <div><dt>Số dư</dt><dd class="balance"></dd></div>
@@ -112,8 +125,26 @@
           <p class="data-note hint" hidden></p>
           <label class="enable-control">
             <input class="account-enable" type="checkbox">
-            <span>Tự điểm danh mỗi 60 phút</span>
+            <span>Tự điểm danh hằng ngày</span>
           </label>
+          <label class="enable-control">
+            <input class="account-spin-enable" type="checkbox">
+            <span>Tự spin khi có vé</span>
+          </label>
+          <label class="reset-control">
+            <span>Mốc đổi ngày</span>
+            <select class="reset-timezone">
+              <option value="Asia/Shanghai">00:00 Shanghai (UTC+8 · 23:00 VN)</option>
+              <option value="Asia/Ho_Chi_Minh">00:00 Việt Nam (UTC+7)</option>
+              <option value="UTC">00:00 UTC</option>
+            </select>
+          </label>
+          <p class="reset-note hint">Điểm danh ưu tiên mốc đổi ngày máy chủ cung cấp, nếu có.</p>
+          <p class="next-checkin hint" hidden></p>
+          <div class="spin-recovery" hidden>
+            <p class="spin-recovery-note hint">Kiểm tra lịch sử quay trên Xingchi trước. Tiếp tục spin sẽ xóa dấu kết quả chưa rõ, đọc lại trạng thái và tự quay bằng vé sẵn có.</p>
+            <button class="resume-spin button" type="button">Tiếp tục spin</button>
+          </div>
           <div class="account-actions">
             <button class="refresh-account button" type="button">Làm mới</button>
             <button class="run-checkin button" type="button">Kiểm tra & điểm danh</button>

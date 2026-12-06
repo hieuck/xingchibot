@@ -1,4 +1,5 @@
-/* Account credentials are read from storage.session only. No credential is part of UI state. */
+/* Credentials persist only in the dedicated, trusted extension token store; never in UI state. */
+importScripts('insights.js');
 (() => {
   'use strict';
 
@@ -7,8 +8,16 @@
   const METADATA_KEY = 'xingchi.accounts.v1';
   const RUNTIME_KEY = 'xingchi.runtime.v1';
   const PENDING_KEY = 'xingchi.pending.v1';
+  const INSIGHTS_KEY = 'xingchi.insights.v1';
+  const insightsAPI = globalThis.XingchiInsights;
   const TOKEN_PREFIX = 'xingchi.token.';
-  const ALARM_NAME = 'xingchi.hourly-checkin';
+  const ALARM_NAME = 'xingchi.reset';
+  const RESET_ZONES = { 'Asia/Shanghai': 8, 'Asia/Ho_Chi_Minh': 7, UTC: 0 };
+  const DEFAULT_RESET_ZONE = 'Asia/Shanghai';
+  const DAY = 24 * 60 * 60 * 1000;
+  const RESET_GRACE = 30000;
+  const EVENT_COOLDOWN = 30000;
+  const MAX_SPINS_PER_EVENT = 20;
   const CAPTURE_TTL = 10 * 60 * 1000;
   const REQUEST_TIMEOUT = 15000;
   const ACCOUNT_SPACING = 2000;
@@ -32,7 +41,7 @@
     'cache_creation_tokens prompt_tokens completion_tokens total_cost actual_cost today_cost today_actual_cost ' +
     'average_duration_ms avg_duration_ms average_first_token_ms rpm tpm request_count tokens cost ' +
     'remaining_spins remaining_boxes spins boxes blind_boxes spin_count box_count available_spins available_boxes available_tickets available_blind_boxes ' +
-    'draws_today remaining_today consume_per_ticket consumed_toward_next ' +
+    'draws_today remaining_today total_tickets used_tickets consume_per_ticket consumed_toward_next prize_index prize_kind prize_amount reward_type reward_value moreAvailable ' +
     'total_spins total_boxes used_spins used_boxes earned_spins earned_boxes spend spent spent_amount ' +
     'weekly_spend weekly_spent daily_spend daily_spent progress threshold next_threshold required_spend ' +
     'next_reward next_reset_at reset_at resets_at reset_time expires_at server_time timezone currency week_end week_start ' +
@@ -42,7 +51,7 @@
   ).split(/\s+/));
   const TEXT_FIELDS = new Set((
     'group_name name title status claimed_at last_checkin_date last_checkin_at next_reset_at reset_at ' +
-    'resets_at reset_time expires_at server_time timezone currency unit week_end week_start'
+    'resets_at reset_time expires_at server_time timezone currency unit week_end week_start prize_kind reward_type'
   ).split(/\s+/));
   const ERROR_TEXT = {
     INVALID_MESSAGE: 'Lệnh không hợp lệ.', UNTRUSTED_SENDER: 'Chỉ trang của tiện ích được thực hiện thao tác này.',
@@ -56,8 +65,12 @@
     API_ERROR: 'Website chưa hoàn tất yêu cầu.', CANCELLED: 'Đã dừng các bước chưa gửi.',
     DISABLED: 'Tự điểm danh chưa được bật cho tài khoản này.', CHECKIN_UNKNOWN: 'Chưa xác định được trạng thái điểm danh hôm nay.',
     BUSY: 'Tài khoản đang được xử lý.', CHECKIN_ALREADY_CLAIMED: 'Tài khoản đã nhận điểm danh hôm nay.',
+    SPIN_UNKNOWN: 'Chưa xác định được số vé hoặc giới hạn quay của tài khoản.',
+    SPIN_UNCERTAIN: 'Chưa xác minh được lượt quay trước. Kiểm tra lịch sử trước khi cho phép tiếp tục.',
+    NOTIFICATIONS_DENIED: 'Chưa được cấp quyền thông báo. Bật quyền trực tiếp trong bảng tổng hợp.',
   };
 
+  const insights = { history: [], settings: insightsAPI.settingsOf(null), notified: {}, lastNoticeAt: 0 };
   const accounts = new Map();
   const jobs = new Map();
   let pending = null;
@@ -66,10 +79,15 @@
   let workTail = Promise.resolve();
   let storageTail = Promise.resolve();
   let alarmTail = Promise.resolve();
+  let alertTail = Promise.resolve();
+  let notificationListenerInstalled = false;
   let nextAccountAt = 0;
   let stopGeneration = 0;
   let revisionSequence = 0;
   let initializationFailed = false;
+  let queueTask = null;
+  let queueAgain = false;
+  let lastSourceWake = -Infinity;
   const queue = { running: false, stopRequested: false, currentAccountId: null, completed: 0, total: 0 };
 
   class WorkerError extends Error {
@@ -112,6 +130,52 @@
     return result;
   };
 
+  const calendarReset = (zone, now = Date.now()) => {
+    const offset = (RESET_ZONES[zone] ?? RESET_ZONES[DEFAULT_RESET_ZONE]) * 60 * 60 * 1000;
+    const today = Math.floor((now + offset) / DAY) * DAY - offset + RESET_GRACE;
+    return today > now ? today : today + DAY;
+  };
+  const resetTimestamp = (value) => {
+    const match = typeof value === 'string'
+      ? /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|[+-](?:0\d|1\d|2[0-3]):[0-5]\d)$/.exec(value)
+      : null;
+    if (!match) return null;
+    const [, yearText, monthText, dayText, hourText, minuteText, secondText, , offset] = match;
+    const year = Number(yearText); const month = Number(monthText); const day = Number(dayText);
+    const hour = Number(hourText); const minute = Number(minuteText); const second = Number(secondText);
+    const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+    const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (month < 1 || month > 12 || day < 1 || day > daysInMonth[month - 1]
+      || hour > 23 || minute > 59 || second > 59) return null;
+    if (offset !== 'Z' && Number(offset.slice(1, 3)) > 23) return null;
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? new Date(parsed).toISOString() : null;
+  };
+  const explicitReset = (value) => {
+    const normalized = resetTimestamp(value);
+    return normalized ? Date.parse(normalized) + RESET_GRACE : null;
+  };
+  const checkinReset = (account) => {
+    const supplied = explicitReset(account.dashboard?.checkin?.next_reset_at);
+    return supplied > Date.now() ? supplied : calendarReset(account.resetTimezone);
+  };
+  function rememberCheckin(account, status, token) {
+    account.dashboard.checkin = metrics(status, token);
+    if (status?.claimed_today === true) account.checkinPendingUntil = 0;
+    const pendingUntil = account.checkinPendingUntil > Date.now() ? account.checkinPendingUntil : 0;
+    account.nextCheckinAt = status?.claimed_today === true || pendingUntil
+      ? new Date(pendingUntil || checkinReset(account)).toISOString() : null;
+  }
+  function restoreSpinPending(value) {
+    if (!value || !Number.isSafeInteger(value.tickets) || value.tickets < 0 || !Number.isSafeInteger(value.draws) || value.draws < 0
+      || !Number.isFinite(value.at) || value.at < 0) return null;
+    return {
+      tickets: value.tickets, draws: value.draws,
+      used: Number.isSafeInteger(value.used) && value.used >= 0 ? value.used : null,
+      resetAt: resetTimestamp(value.resetAt), at: value.at,
+    };
+  }
+
   function restoreDashboard(value, token) {
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const dashboard = {};
@@ -142,8 +206,10 @@
         }
         return {
           accountId: account.accountId, identity: { ...account.identity }, label: account.label, enabled: account.enabled,
+          spinEnabled: account.spinEnabled, resetTimezone: account.resetTimezone, spinPending: Boolean(account.spinPending),
+          nextCheckinAt: account.nextCheckinAt, lastSpinResult: account.lastSpinResult, automationNotBefore: account.automationNotBefore,
           status: account.status, busy: account.busy, dashboard,
-          lastCheckedAt: account.lastCheckedAt, lastResult: account.lastResult, error: account.error,
+          lastCheckedAt: account.lastCheckedAt, usageCheckedAt: account.usageCheckedAt, lastResult: account.lastResult, error: account.error,
         };
       }),
       pending: pending ? {
@@ -151,6 +217,9 @@
         status: pending.accountId ? 'awaiting-confirmation' : 'awaiting-capture', expiresAt: pending.expiresAt,
       } : null,
       queue: { ...queue, stopping: queue.stopRequested },
+      history: insightsAPI.cleanHistory(insights.history, new Set(accounts.keys())),
+      alerts: insightsAPI.alertsFor(accounts.values(), insights.settings),
+      alertSettings: { ...insights.settings },
     };
   }
 
@@ -160,22 +229,148 @@
     return task;
   }
 
+  function saveInsights(force = false) {
+    return store(async () => {
+      const previous = JSON.stringify([insights.history, insights.notified]);
+      insights.history = insightsAPI.cleanHistory(insights.history, new Set(accounts.keys()));
+      insights.notified = insightsAPI.cleanNotified(insights.notified, new Set(accounts.keys()));
+      if (force || previous !== JSON.stringify([insights.history, insights.notified])) {
+        await chrome.storage.local.set({ [INSIGHTS_KEY]: insights });
+      }
+    });
+  }
+
+  function installNotificationListener() {
+    if (notificationListenerInstalled || !chrome.notifications?.onClicked) return;
+    notificationListenerInstalled = true;
+    chrome.notifications.onClicked.addListener((id) => {
+      if (id !== 'xingchi.summary') return;
+      void chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html'), active: true }).catch(() => {});
+      void chrome.notifications.clear(id).catch(() => {});
+    });
+  }
+
+  function syncAlerts(summary = null) {
+    const task = alertTail.then(async () => {
+      const alerts = insightsAPI.alertsFor(accounts.values(), insights.settings);
+      try {
+        await chrome.action?.setBadgeBackgroundColor({ color: '#b45309' });
+        await chrome.action?.setBadgeText({ text: alerts.length ? alerts.length > 99 ? '99+' : String(alerts.length) : '' });
+      } catch { /* A badge failure must not interrupt a safely locked job. */ }
+      installNotificationListener();
+      if (queue.running || [...accounts.values()].some((account) => account.busy)) return;
+      const active = new Set(alerts.map((alert) => alert.accountId));
+      let changed = false;
+      for (const [accountId, mark] of Object.entries(insights.notified)) {
+        const account = accounts.get(accountId);
+        const balance = account?.dashboard?.profile?.balance;
+        const resolvedBalance = mark.code !== 'LOW_BALANCE' || insights.settings.lowBalance === null
+          || typeof balance === 'number' && Number.isFinite(balance) && balance >= insights.settings.lowBalance;
+        if (!account || !active.has(accountId) && resolvedBalance && Date.parse(account.lastCheckedAt) > mark.at) {
+          delete insights.notified[accountId]; changed = true;
+        }
+      }
+      if (changed) await saveInsights(true);
+      if (!insights.settings.desktop || insightsAPI.isQuietTime(insights.settings)
+        || !chrome.notifications?.create || !await chrome.permissions?.contains({ permissions: ['notifications'] })) return;
+      const noticeCode = (code) => ['LOGIN_EXPIRED', 'IDENTITY_MISMATCH', 'NEEDS_LOGIN'].includes(code) ? 'NEEDS_LOGIN' : code;
+      const fresh = alerts.filter((alert) => insights.notified[alert.accountId]?.code !== noticeCode(alert.code));
+      const now = Date.now();
+      if (now - insights.lastNoticeAt < (fresh.length ? 5 * 60000 : 30 * 60000) || !fresh.length && !summary) return;
+      for (const alert of fresh) insights.notified[alert.accountId] = { code: noticeCode(alert.code), at: now };
+      insights.lastNoticeAt = now;
+      // Commit anti-spam markers first; a worker crash cannot cause repeated notifications.
+      await saveInsights(true);
+      await chrome.notifications.create('xingchi.summary', {
+        type: 'basic', iconUrl: chrome.runtime.getURL('icon-128.png'), title: 'XingchiBot',
+        message: summary
+          ? `Đã xử lý ${summary.completed}/${summary.total} tài khoản; ${alerts.length} tài khoản cần chú ý. Mở bảng tổng hợp để xem kết quả.`
+          : `${alerts.length} tài khoản cần chú ý. Mở bảng tổng hợp để kiểm tra.`,
+      });
+    });
+    alertTail = task.catch(() => {});
+    return alertTail;
+  }
+
+  async function configureAlerts(message) {
+    if (!insightsAPI.validSettings(message)) fail('INVALID_MESSAGE');
+    if (message.desktop && !await chrome.permissions?.contains({ permissions: ['notifications'] })) fail('NOTIFICATIONS_DENIED');
+    insights.settings = insightsAPI.settingsOf(message);
+    await saveInsights(true);
+    await publish();
+  }
+
+  function recordActivity(fields) {
+    const entry = { ...fields, id: crypto.randomUUID(), at: new Date().toISOString() };
+    return store(async () => {
+      insights.history = insightsAPI.cleanHistory([entry, ...insights.history], new Set(accounts.keys()));
+      await chrome.storage.local.set({ [INSIGHTS_KEY]: insights });
+    });
+  }
+
+  async function recordJob(account, kind, source) {
+    const result = account.lastResult || { kind: 'error' };
+    const log = (action, outcome) => recordActivity({
+      accountId: account.accountId, action, source,
+      outcome: action === 'spin' && account.spinPending ? 'uncertain'
+        : action === 'checkin' && account.checkinPendingUntil > Date.now() ? 'submitted-unverified' : outcome.kind,
+      count: outcome.count ?? null, errorCode: account.error?.code ?? null,
+    });
+    if (kind === 'refresh') await log('refresh', result);
+    else if (kind === 'checkin') await log('checkin', result);
+    else if (result.kind === 'automated') {
+      if (result.checkin) await log('checkin', result.checkin);
+      if (result.spin) await log('spin', result.spin);
+    } else if (['claimed', 'already-claimed', 'disabled', 'submitted-unverified'].includes(result.kind)) await log('checkin', result);
+    else if (account.spinPending) await log('spin', { kind: 'uncertain', count: account.lastSpinResult?.count });
+    else if (account.checkinPendingUntil > Date.now()) await log('checkin', { kind: 'submitted-unverified' });
+    else await log('automation', result);
+  }
+
+  async function readToken(accountId) {
+    return (await chrome.storage.local.get(tokenKey(accountId)))[tokenKey(accountId)] ?? null;
+  }
+
+  // The token is the one credential that must outlive the browser, so it stays in the
+  // extension's own storage. It is never part of metadata, snapshots, broadcasts or logs.
+  function writeToken(accountId, token) {
+    return store(() => chrome.storage.local.set({ [tokenKey(accountId)]: token }))
+      .then(() => store(() => chrome.storage.session.remove(tokenKey(accountId))));
+  }
+
+  async function clearToken(accountId) {
+    await store(() => chrome.storage.local.remove(tokenKey(accountId)));
+    await store(() => chrome.storage.session.remove(tokenKey(accountId)));
+  }
+
   function saveMetadata() {
-    const metadata = [...accounts.values()].map(({ accountId, identity, label, enabled }) => ({ accountId, identity: { ...identity }, label, enabled }));
+    const metadata = [...accounts.values()].map(({ accountId, identity, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil }) => (
+      { accountId, identity: { ...identity }, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil }
+    ));
     return store(() => chrome.storage.local.set({ [METADATA_KEY]: metadata }));
   }
 
-  async function publish() {
+  async function publish(summary = null) {
     const state = snapshot();
     await store(() => chrome.storage.session.set({ [RUNTIME_KEY]: state.accounts }));
+    await syncAlerts(summary);
     try { await chrome.runtime.sendMessage({ type: 'state:changed', state }); } catch { /* The popup may be closed. */ }
   }
 
   function ensureAlarm() {
     const task = alarmTail.then(async () => {
-      if ([...accounts.values()].some((account) => account.enabled)) {
+      await chrome.alarms.clear('xingchi.hourly-checkin');
+      await chrome.alarms.clear('xingchi.daily-checkin');
+      const deadlines = [...accounts.values()].flatMap((account) => [
+        ...(account.enabled ? [checkinReset(account)] : []),
+        ...(account.spinEnabled ? [calendarReset(account.resetTimezone)] : []),
+      ]);
+      if (deadlines.length) {
+        const when = Math.min(...deadlines);
         const alarm = await chrome.alarms.get(ALARM_NAME);
-        if (!alarm || alarm.periodInMinutes !== 60) await chrome.alarms.create(ALARM_NAME, { delayInMinutes: 60, periodInMinutes: 60 });
+        if (!alarm || alarm.periodInMinutes || (alarm.scheduledTime ?? alarm.when) !== when) {
+          await chrome.alarms.create(ALARM_NAME, { when });
+        }
       } else await chrome.alarms.clear(ALARM_NAME);
     });
     alarmTail = task.catch(() => {});
@@ -184,27 +379,63 @@
 
   async function initialize() {
     await chrome.storage.session.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
-    await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
-    const [local, session] = await Promise.all([
-      chrome.storage.local.get(METADATA_KEY), chrome.storage.session.get(null),
+    if (typeof chrome.storage.local.setAccessLevel === 'function') {
+      await chrome.storage.local.setAccessLevel({ accessLevel: 'TRUSTED_CONTEXTS' });
+    }
+    const [stored, session] = await Promise.all([
+      chrome.storage.local.get(null), chrome.storage.session.get(null),
     ]);
+    // A session-scoped token is gone when the browser exits, which forced a full
+    // re-add after every restart. Move verified tokens into the extension's own
+    // storage and drop the session copies; the rest of the state still never persists.
+    const migratedTokens = {};
+    const sessionTokenKeys = [];
+    for (const [key, value] of Object.entries(session)) {
+      if (!key.startsWith(TOKEN_PREFIX)) continue;
+      sessionTokenKeys.push(key);
+      if (validToken(value) && !stored[key]) migratedTokens[key] = value;
+    }
+    if (Object.keys(migratedTokens).length) {
+      await chrome.storage.local.set(migratedTokens);
+      Object.assign(stored, migratedTokens);
+    }
+    // Only drop the session copies after the durable copy is in place, so a failed
+    // write cannot lose a credential the user already verified.
+    if (sessionTokenKeys.length) await chrome.storage.session.remove(sessionTokenKeys);
+    const local = stored;
     const previous = Array.isArray(session[RUNTIME_KEY]) ? session[RUNTIME_KEY] : [];
     for (const entry of Array.isArray(local[METADATA_KEY]) ? local[METADATA_KEY] : []) {
       const accountId = idOf(entry?.accountId);
       if (!accountId || idOf(entry?.identity?.id) !== accountId) continue;
-      const credential = session[tokenKey(accountId)];
+      const credential = local[tokenKey(accountId)];
       const saved = previous.find((item) => item.accountId === accountId);
       accounts.set(accountId, {
         accountId, identity: identityOf(entry.identity, credential), label: text(entry.label, credential).slice(0, 80), enabled: entry.enabled === true,
+        spinEnabled: entry.spinEnabled === true,
+        resetTimezone: Object.hasOwn(RESET_ZONES, entry.resetTimezone) ? entry.resetTimezone : DEFAULT_RESET_ZONE,
+        spinPending: restoreSpinPending(entry.spinPending),
+        checkinPendingUntil: Number.isFinite(entry.checkinPendingUntil) && entry.checkinPendingUntil > 0 ? entry.checkinPendingUntil : 0,
+        nextCheckinAt: typeof saved?.nextCheckinAt === 'string' && Number.isFinite(Date.parse(saved.nextCheckinAt)) ? saved.nextCheckinAt : null,
+        lastSpinResult: restoreSpinPending(entry.spinPending) ? { kind: 'uncertain', count: 0 } : null,
+        automationNotBefore: Number.isFinite(saved?.automationNotBefore) && saved.automationNotBefore < Date.now() + EVENT_COOLDOWN ? saved.automationNotBefore : 0,
         revision: ++revisionSequence, busy: false, controller: null,
         status: validToken(credential) ? 'ready' : 'needs-login',
         dashboard: restoreDashboard(saved?.dashboard, credential),
         lastCheckedAt: typeof saved?.lastCheckedAt === 'string' && Number.isFinite(Date.parse(saved.lastCheckedAt)) ? saved.lastCheckedAt : null,
+        usageCheckedAt: resetTimestamp(saved?.usageCheckedAt),
         lastResult: null, error: null,
       });
     }
+    const savedInsights = local[INSIGHTS_KEY];
+    insights.history = insightsAPI.cleanHistory(savedInsights?.history, new Set(accounts.keys()));
+    insights.settings = insightsAPI.settingsOf(savedInsights?.settings);
+    insights.notified = insightsAPI.cleanNotified(savedInsights?.notified, new Set(accounts.keys()));
+    insights.lastNoticeAt = Number.isFinite(savedInsights?.lastNoticeAt) && savedInsights.lastNoticeAt <= Date.now()
+      && savedInsights.lastNoticeAt >= 0 ? savedInsights.lastNoticeAt : 0;
+    await saveInsights(true);
+    await syncAlerts();
     const candidate = session[PENDING_KEY];
-    if (candidate && Number.isInteger(candidate.tabId) && candidate.expiresAt > Date.now()) {
+    if (candidate && (candidate.tabId === null || Number.isInteger(candidate.tabId)) && candidate.expiresAt > Date.now()) {
       pending = {
         tabId: candidate.tabId, nonce: text(candidate.nonce), expiresAt: candidate.expiresAt,
         accountId: idOf(candidate.accountId), identity: candidate.identity ? identityOf(candidate.identity, candidate.token) : null,
@@ -215,21 +446,21 @@
 
   const ready = initialize().catch(() => { initializationFailed = true; });
 
-  async function request(path, token, method = 'GET', controller = new AbortController()) {
+  async function request(path, token, method = 'GET', controller = new AbortController(), timezone = browserTimezone()) {
     if (!validToken(token)) fail('LOGIN_EXPIRED');
-    if (!(method === 'GET' && READ_PATHS.has(path) || method === 'POST' && path === '/user/checkin')) fail('INVALID_MESSAGE');
+    if (!(method === 'GET' && READ_PATHS.has(path) || method === 'POST' && ['/user/checkin', '/lottery/draw'].includes(path))) fail('INVALID_MESSAGE');
     if (controller.signal.aborted) fail('CANCELLED');
     let timedOut = false;
     const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT);
     try {
       const url = new URL(API_ROOT + path);
-      if (method === 'GET') url.searchParams.set('timezone', browserTimezone());
+      if (method === 'GET') url.searchParams.set('timezone', timezone);
       const headers = {
         Authorization: `Bearer ${token}`,
         Accept: 'application/json',
         'X-User-UI-Request': '1',
       };
-      if (method === 'POST') headers['Content-Type'] = 'application/json';
+      if (method === 'POST' && path === '/user/checkin') headers['Content-Type'] = 'application/json';
       const response = await fetch(url.href, {
         method, credentials: 'omit', redirect: 'error', cache: 'no-store',
         headers, signal: controller.signal,
@@ -274,9 +505,26 @@
     await publish();
   }
 
+  async function manualAccount(token) {
+    if (captureBusy || confirmationBusy) fail('BUSY');
+    captureBusy = true;
+    try {
+      pending = null;
+      await store(() => chrome.storage.session.remove(PENDING_KEY));
+      if (!validToken(token)) fail('NO_TOKEN');
+      const identity = identityOf(await request('/user/profile', token), token);
+      const candidate = { tabId: null, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: identity.id, identity };
+      pending = candidate;
+      await store(() => chrome.storage.session.set({ [PENDING_KEY]: { ...candidate, token } }));
+      await publish();
+    } finally { captureBusy = false; }
+  }
+
   async function captureAccount() {
     if (captureBusy || confirmationBusy) fail('BUSY');
     const candidate = currentPending();
+    if (captureBusy || confirmationBusy) fail('BUSY');
+    if (candidate.tabId === null) fail('NO_PENDING_TAB');
     captureBusy = true;
     try {
       candidate.accountId = null;
@@ -317,20 +565,29 @@
       const previous = accounts.get(accountId);
       if (previous) { previous.revision = ++revisionSequence; previous.controller?.abort(); previous.status = 'needs-login'; }
       const previousRevision = previous?.revision;
-      await store(() => chrome.storage.session.set({ [tokenKey(accountId)]: stored.token }));
+      await writeToken(accountId, stored.token);
       if (pending !== candidate || accounts.get(accountId) !== previous || previous?.revision !== previousRevision) {
-        await store(() => chrome.storage.session.remove(tokenKey(accountId)));
+        await clearToken(accountId);
         fail('CANCELLED');
       }
       accounts.set(accountId, {
         accountId, identity, label: text(label ?? previous?.label ?? identity.username, stored.token).trim().slice(0, 80),
-        enabled: previous?.enabled === true, revision: ++revisionSequence,
-        status: 'ready', busy: false, controller: null, dashboard: null,
-        lastCheckedAt: null, lastResult: null, error: null,
+        enabled: previous?.enabled === true, spinEnabled: previous?.spinEnabled === true,
+        resetTimezone: Object.hasOwn(RESET_ZONES, previous?.resetTimezone) ? previous.resetTimezone : DEFAULT_RESET_ZONE,
+        spinPending: restoreSpinPending(previous?.spinPending),
+        checkinPendingUntil: Number.isFinite(previous?.checkinPendingUntil) ? previous.checkinPendingUntil : 0,
+        nextCheckinAt: previous?.nextCheckinAt || null,
+        lastSpinResult: previous?.lastSpinResult || null,
+        automationNotBefore: 0,
+        revision: ++revisionSequence,
+        status: 'ready', busy: false, controller: null, dashboard: previous?.dashboard || null,
+        lastCheckedAt: previous?.lastCheckedAt || null, usageCheckedAt: previous?.usageCheckedAt || null, lastResult: null, error: null,
       });
       pending = null;
       await store(() => chrome.storage.session.remove(PENDING_KEY));
-      await saveMetadata(); await ensureAlarm(); await publish();
+      await saveMetadata();
+      await recordActivity({ accountId, action: 'connection', outcome: 'connected', source: 'manual' });
+      await ensureAlarm(); await publish();
     } finally { confirmationBusy = false; }
   }
 
@@ -346,7 +603,8 @@
     account.controller?.abort();
     if (remove) {
       accounts.delete(accountId);
-      await store(() => chrome.storage.session.remove(tokenKey(accountId)));
+      await saveInsights();
+      await clearToken(accountId);
       if (pending?.accountId === accountId) {
         pending = null;
         await store(() => chrome.storage.session.remove(PENDING_KEY));
@@ -355,18 +613,170 @@
     await saveMetadata(); await ensureAlarm(); await publish();
   }
 
+  async function changeAutomation(accountId, options) {
+    const account = accountFor(accountId);
+    const hasSpin = Object.hasOwn(options, 'spinEnabled');
+    const hasZone = Object.hasOwn(options, 'resetTimezone');
+    if (!hasSpin && !hasZone || hasSpin && typeof options.spinEnabled !== 'boolean'
+      || hasZone && !Object.hasOwn(RESET_ZONES, options.resetTimezone)) fail('INVALID_MESSAGE');
+    account.revision = ++revisionSequence;
+    account.controller?.abort();
+    if (hasSpin) account.spinEnabled = options.spinEnabled;
+    if (hasZone) {
+      account.resetTimezone = options.resetTimezone;
+      account.nextCheckinAt = null;
+    }
+    await saveMetadata(); await ensureAlarm(); await publish();
+  }
+
   function assertCurrent(account, revision, generation, kind) {
     if (accounts.get(account.accountId) !== account || account.revision !== revision || generation !== stopGeneration) fail('CANCELLED');
     if (kind === 'checkin' && !account.enabled) fail('DISABLED');
   }
 
-  async function executeJob(accountId, kind, generation, expectedAccount, revision) {
+  function sourceDay(value, zone) {
+    const offset = (RESET_ZONES[zone] ?? RESET_ZONES[DEFAULT_RESET_ZONE]) * 60 * 60 * 1000;
+    return Math.floor((value + offset) / DAY);
+  }
+
+  function lotteryCounters(value) {
+    return value?.enabled === true
+      && Number.isSafeInteger(value.available_tickets) && value.available_tickets >= 0
+      && Number.isSafeInteger(value.draws_today) && value.draws_today >= 0
+      && Number.isSafeInteger(value.daily_limit) && value.daily_limit >= 0;
+  }
+
+  function spinConfirmed(after, intent, zone) {
+    const confirmedResetAt = resetTimestamp(after?.reset_at);
+    const weeklyUsage = typeof intent.resetAt === 'string' && intent.resetAt === confirmedResetAt
+      && Number.isSafeInteger(intent.used) && Number.isSafeInteger(after?.used_tickets) && after.used_tickets === intent.used + 1;
+    const sameSourceDay = sourceDay(intent.at, zone) === sourceDay(Date.now(), zone);
+    // A prize or weekly usage alone cannot refresh cached ticket/daily allowances.
+    // Keep the durable intent until the counters used to authorize the next POST agree.
+    return after?.available_tickets === intent.tickets - 1
+      && (sameSourceDay ? after?.draws_today === intent.draws + 1 : weeklyUsage);
+  }
+
+  async function checkinTask(account, token, controller, revision, generation, kind, force = false) {
+    if (!account.enabled) return { kind: 'disabled' };
+    if (!force && account.dashboard?.checkin?.claimed_today === true && Date.parse(account.nextCheckinAt) > Date.now()) {
+      return { kind: 'already-claimed' };
+    }
+    const status = await request('/user/checkin', token, 'GET', controller, account.resetTimezone);
+    assertCurrent(account, revision, generation, kind);
+    account.dashboard = account.dashboard || {};
+    rememberCheckin(account, status, token);
+    if (status?.claimed_today === true) {
+      account.checkinPendingUntil = 0;
+      await saveMetadata();
+      return { kind: 'already-claimed' };
+    }
+    if (status?.enabled === false) return { kind: 'disabled' };
+    if (status?.enabled !== true || status?.claimed_today !== false) fail('CHECKIN_UNKNOWN');
+    if (account.checkinPendingUntil > Date.now()) return { kind: 'submitted-unverified' };
+    account.checkinPendingUntil = 0;
+    assertCurrent(account, revision, generation, kind);
+    account.checkinPendingUntil = checkinReset(account);
+    await saveMetadata();
+    let alreadyClaimed = false;
+    try { await request('/user/checkin', token, 'POST', controller); }
+    catch (error) {
+      if (error.code !== 'CHECKIN_ALREADY_CLAIMED') throw error;
+      alreadyClaimed = true;
+    }
+    assertCurrent(account, revision, generation, kind);
+    const verified = await request('/user/checkin', token, 'GET', controller, account.resetTimezone);
+    assertCurrent(account, revision, generation, kind);
+    rememberCheckin(account, verified, token);
+    await saveMetadata();
+    return { kind: verified?.claimed_today === true ? alreadyClaimed ? 'already-claimed' : 'claimed' : 'submitted-unverified' };
+  }
+
+  async function spinTask(account, token, controller, revision, generation, kind, resume = false) {
+    if (!account.spinEnabled) return { kind: 'disabled', count: 0 };
+    account.dashboard = account.dashboard || {};
+    let status = await request('/lottery', token, 'GET', controller, account.resetTimezone);
+    assertCurrent(account, revision, generation, kind);
+    account.dashboard.lottery = metrics(status, token);
+    let count = 0;
+    if (!account.spinPending && status?.enabled === false) {
+      account.lastSpinResult = { kind: 'disabled', count };
+      return account.lastSpinResult;
+    }
+    if (!account.spinPending && status?.enabled === true && status?.available_tickets === 0) {
+      account.lastSpinResult = { kind: 'no-tickets', count };
+      return account.lastSpinResult;
+    }
+    if (!lotteryCounters(status)) {
+      account.error = publicError(new WorkerError('SPIN_UNKNOWN'));
+      account.lastSpinResult = { kind: 'error', count };
+      return account.lastSpinResult;
+    }
+    if (account.spinPending) {
+      if (!resume) {
+        account.lastSpinResult = { kind: 'uncertain', count };
+        return account.lastSpinResult;
+      }
+      if (spinConfirmed(status, account.spinPending, account.resetTimezone)) count = 1;
+      account.spinPending = null;
+      await saveMetadata();
+    }
+    while (count < MAX_SPINS_PER_EVENT) {
+      if (!lotteryCounters(status)) break;
+      if (status.available_tickets === 0) {
+        account.lastSpinResult = { kind: count ? 'spun' : 'no-tickets', count };
+        return account.lastSpinResult;
+      }
+      if (status.daily_limit > 0 && status.draws_today >= status.daily_limit) {
+        account.lastSpinResult = { kind: count ? 'spun' : 'daily-limit', count };
+        return account.lastSpinResult;
+      }
+      assertCurrent(account, revision, generation, kind);
+      const intent = {
+        tickets: status.available_tickets, draws: status.draws_today,
+        used: Number.isSafeInteger(status.used_tickets) ? status.used_tickets : null,
+        resetAt: resetTimestamp(status.reset_at), at: Date.now(),
+      };
+      account.spinPending = intent;
+      await saveMetadata();
+      let result;
+      try {
+        result = await request('/lottery/draw', token, 'POST', controller);
+        assertCurrent(account, revision, generation, kind);
+        status = await request('/lottery', token, 'GET', controller, account.resetTimezone);
+        assertCurrent(account, revision, generation, kind);
+      } catch (error) {
+        account.lastSpinResult = { kind: 'uncertain', count };
+        if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+        account.error = publicError(new WorkerError('SPIN_UNCERTAIN'));
+        return account.lastSpinResult;
+      }
+      account.dashboard.lottery = metrics(status, token);
+      if (!spinConfirmed(status, intent, account.resetTimezone)) {
+        account.lastSpinResult = { kind: 'uncertain', count };
+        account.error = publicError(new WorkerError('SPIN_UNCERTAIN'));
+        return account.lastSpinResult;
+      }
+      count++;
+      account.spinPending = null;
+      account.lastSpinResult = { kind: 'spun', count, result: metrics(result, token) };
+      await saveMetadata();
+    }
+    if (count >= MAX_SPINS_PER_EVENT) account.lastSpinResult = { kind: 'spun', count, moreAvailable: true };
+    return account.lastSpinResult || { kind: 'no-tickets', count };
+  }
+
+  async function executeJob(accountId, kind, generation, expectedAccount, revision, source) {
+    const automated = kind === 'automation' || kind === 'resumeSpin';
     const account = accounts.get(accountId);
-    if (!account || account !== expectedAccount || account.revision !== revision || generation !== stopGeneration || kind === 'checkin' && !account.enabled) return { kind: 'skipped' };
-    const token = (await chrome.storage.session.get(tokenKey(accountId)))[tokenKey(accountId)];
+    if (!account || account !== expectedAccount || account.revision !== revision || generation !== stopGeneration
+      || kind === 'checkin' && !account.enabled || kind === 'resumeSpin' && !account.spinEnabled) return { kind: 'skipped' };
+    const token = await readToken(accountId);
     assertCurrent(account, revision, generation, kind);
     if (!validToken(token)) {
       account.status = account.status === 'expired' ? 'expired' : 'needs-login';
+      await recordActivity({ accountId, action: kind === 'refresh' ? 'refresh' : kind === 'checkin' ? 'checkin' : 'automation',
+        outcome: 'needs-login', source, errorCode: 'NEEDS_LOGIN' });
       await publish();
       return { kind: 'needs-login' };
     }
@@ -386,39 +796,43 @@
         for (const [section, path] of SECTIONS) {
           assertCurrent(account, revision, generation, kind);
           try {
-            const data = await request(path, token, 'GET', controller);
+            const data = await request(path, token, 'GET', controller, section === 'checkin' || section === 'lottery' ? account.resetTimezone : browserTimezone());
             assertCurrent(account, revision, generation, kind);
-            account.dashboard[section] = metrics(data, token);
+            if (section === 'checkin') rememberCheckin(account, data, token);
+            else account.dashboard[section] = metrics(data, token);
+            if (section === 'usage') account.usageCheckedAt = new Date().toISOString();
           } catch (error) {
             assertCurrent(account, revision, generation, kind);
             if (error.code === 'LOGIN_EXPIRED' || controller.signal.aborted) throw error;
             account.dashboard[section] = null;
+            if (section === 'usage') account.usageCheckedAt = null;
             errors[section] = publicError(error);
           }
         }
         account.dashboard.errors = errors;
         account.lastResult = { kind: Object.keys(errors).length ? 'partial' : 'refreshed' };
         if (Object.keys(errors).length) account.error = publicError(new WorkerError('API_ERROR'));
-      } else {
-        const status = await request('/user/checkin', token, 'GET', controller);
-        assertCurrent(account, revision, generation, kind);
-        account.dashboard.checkin = metrics(status, token);
-        if (status?.enabled === false) account.lastResult = { kind: 'disabled' };
-        else if (status?.claimed_today === true) account.lastResult = { kind: 'already-claimed' };
-        else if (status?.enabled === true && status?.claimed_today === false) {
-          assertCurrent(account, revision, generation, kind);
-          let alreadyClaimed = false;
-          try { await request('/user/checkin', token, 'POST', controller); }
+      } else if (kind === 'checkin') {
+        account.lastResult = await checkinTask(account, token, controller, revision, generation, kind, true);
+      } else if (automated) {
+        const outcome = {};
+        if (kind === 'automation' && account.enabled) {
+          try { outcome.checkin = await checkinTask(account, token, controller, revision, generation, kind); }
           catch (error) {
-            if (error.code !== 'CHECKIN_ALREADY_CLAIMED') throw error;
-            alreadyClaimed = true;
+            if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+            account.error = publicError(error);
+            outcome.checkin = { kind: 'error' };
           }
-          assertCurrent(account, revision, generation, kind);
-          const verified = await request('/user/checkin', token, 'GET', controller);
-          assertCurrent(account, revision, generation, kind);
-          account.dashboard.checkin = metrics(verified, token);
-          account.lastResult = { kind: verified?.claimed_today === true ? alreadyClaimed ? 'already-claimed' : 'claimed' : 'submitted-unverified' };
-        } else fail('CHECKIN_UNKNOWN');
+        }
+        if (account.spinEnabled && !controller.signal.aborted) {
+          try { outcome.spin = await spinTask(account, token, controller, revision, generation, kind, kind === 'resumeSpin'); }
+          catch (error) {
+            if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+            account.error = publicError(error);
+            outcome.spin = { kind: 'error' };
+          }
+        }
+        account.lastResult = account.spinEnabled ? { kind: 'automated', ...outcome } : outcome.checkin || { kind: 'automated' };
       }
       assertCurrent(account, revision, generation, kind);
       account.status = 'ready';
@@ -431,7 +845,7 @@
       if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') {
         account.status = error.code === 'LOGIN_EXPIRED' ? 'expired' : 'identity-mismatch';
         account.dashboard = null;
-        await store(() => chrome.storage.session.remove(tokenKey(accountId)));
+        await clearToken(accountId);
       }
       return account.lastResult;
     } finally {
@@ -440,11 +854,13 @@
         account.controller = null;
       }
       nextAccountAt = Date.now() + ACCOUNT_SPACING;
+      if (accounts.get(accountId) === account && account.revision === revision) await recordJob(account, kind, source);
+      await ensureAlarm();
       await publish();
     }
   }
 
-  function scheduleJob(accountId, kind, generation = stopGeneration) {
+  function scheduleJob(accountId, kind, generation = stopGeneration, source = 'manual') {
     const expectedAccount = accounts.get(accountId);
     const revision = expectedAccount?.revision;
     const key = `${accountId}:${kind}:${generation}:${revision}`;
@@ -452,7 +868,7 @@
     const task = workTail.catch(() => {}).then(async () => {
       const wait = Math.max(0, nextAccountAt - Date.now());
       if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
-      return executeJob(accountId, kind, generation, expectedAccount, revision);
+      return executeJob(accountId, kind, generation, expectedAccount, revision, source);
     });
     jobs.set(key, task);
     workTail = task.finally(() => {
@@ -466,31 +882,83 @@
     return task;
   }
 
-  async function startQueue() {
-    if (queue.running) return;
-    if (jobs.size > 0) fail('BUSY');
-    const selected = [...accounts.values()].filter((account) => account.enabled).map((account) => ({ account, revision: account.revision }));
+  async function startQueue(wait = false, rerun = false, source = 'manual', mode = 'automation') {
+    if (queue.running) {
+      if (mode === 'refresh' || queue.mode === 'refresh' && !rerun) fail('BUSY');
+      if (rerun && queue.mode !== 'refresh') queueAgain = true;
+      if (wait) await queueTask;
+      return;
+    }
+    if (jobs.size > 0) {
+      if (wait) { await workTail.catch(() => {}); return startQueue(true, rerun, source, mode); }
+      if (rerun) {
+        queueAgain = true;
+        void workTail.then(() => {
+          if (!queue.running && queueAgain && jobs.size === 0) { queueAgain = false; void startQueue(false, false, source).catch(() => {}); }
+        }).catch(() => {});
+        return;
+      }
+      fail('BUSY');
+    }
     const generation = stopGeneration;
-    Object.assign(queue, { running: true, stopRequested: false, currentAccountId: null, completed: 0, total: selected.length });
+    Object.assign(queue, { running: true, mode, stopRequested: false, currentAccountId: null,
+      completed: 0, total: 0, succeeded: 0, failed: 0, uncertain: 0, skipped: 0 });
     await publish();
-    void (async () => {
+    await ensureAlarm();
+    const task = (async () => {
+      let repeat = true;
+      let failed = false;
       try {
-        for (const { account, revision } of selected) {
-          const accountId = account.accountId;
-          if (generation !== stopGeneration) break;
-          if (accounts.get(accountId) !== account || account.revision !== revision || !account.enabled) continue;
-          queue.currentAccountId = accountId;
-          await publish();
-          if (generation !== stopGeneration) break;
-          await scheduleJob(accountId, 'checkin', generation);
-          queue.completed++;
+        while (repeat && generation === stopGeneration) {
+          queueAgain = false;
+          const selected = [...accounts.values()].filter((account) => mode === 'refresh' || account.enabled || account.spinEnabled)
+            .map((account) => ({ account, revision: account.revision }));
+          queue.total += selected.length;
+          for (const { account, revision } of selected) {
+            const accountId = account.accountId;
+            if (generation !== stopGeneration) break;
+            if (accounts.get(accountId) !== account || account.revision !== revision
+              || mode !== 'refresh' && !(account.enabled || account.spinEnabled)) { queue.skipped++; continue; }
+            queue.currentAccountId = accountId;
+            await publish();
+            if (generation !== stopGeneration) break;
+            const result = await scheduleJob(accountId, mode === 'refresh' ? 'refresh' : 'automation', generation, source);
+            queue.completed++;
+            if (account.spinPending || account.checkinPendingUntil > Date.now()) queue.uncertain++;
+            else if (['needs-login', 'skipped', 'disabled', 'cancelled'].includes(result?.kind)) queue.skipped++;
+            else if (result?.kind === 'error' || result?.kind === 'partial' || account.error) queue.failed++;
+            else queue.succeeded++;
+          }
+          repeat = mode !== 'refresh' && queueAgain && generation === stopGeneration;
         }
-      } catch { /* An unavailable store cannot make the next operation safe. Stop this batch. */ }
+      } catch { failed = true; /* Stop the batch when durable state cannot be committed. */ }
       finally {
+        const summary = { ...queue };
+        const outcome = generation !== stopGeneration ? 'cancelled' : failed ? 'error'
+          : summary.failed || summary.uncertain || summary.skipped ? 'partial' : 'completed';
         Object.assign(queue, { running: false, stopRequested: false, currentAccountId: null });
-        try { await publish(); } catch { /* Storage failures are reported by the next UI request. */ }
+        queueAgain = false;
+        try {
+          if (summary.total) await recordActivity({ accountId: null, action: 'queue', outcome, source, count: summary.completed });
+          await ensureAlarm(); await publish(summary.total ? summary : null);
+        } catch { /* The next worker event will reconcile the schedule. */ }
       }
     })();
+    queueTask = task;
+    task.finally(() => { if (queueTask === task) queueTask = null; }).catch(() => {});
+    if (wait) await task;
+  }
+
+  async function runAutomation(force = false, source = 'automation') {
+    if (!force) {
+      const now = Date.now();
+      if (now - lastSourceWake < EVENT_COOLDOWN) {
+        if (queue.running) queueAgain = true;
+        return;
+      }
+      lastSourceWake = now;
+    }
+    await startQueue(false, true, source);
   }
 
   async function stopQueue() {
@@ -498,13 +966,14 @@
     if (!active) return;
     stopGeneration++;
     queue.stopRequested = true;
+    queueAgain = false;
     for (const account of accounts.values()) account.controller?.abort();
     await publish();
   }
 
   function trustedUI(sender) {
-    return sender?.id === chrome.runtime.id && !sender.tab && typeof sender.url === 'string'
-      && sender.url.startsWith(chrome.runtime.getURL(''));
+    return sender?.id === chrome.runtime.id
+      && ['popup.html', 'dashboard.html'].some((page) => sender.url === chrome.runtime.getURL(page));
   }
 
   async function handle(message, sender) {
@@ -514,19 +983,32 @@
     if (!message || typeof message.type !== 'string') fail('INVALID_MESSAGE');
     const accountId = idOf(message.accountId);
     switch (message.type) {
-      case 'state:get': break;
+      case 'state:get': await saveInsights(); await syncAlerts(); break;
+      case 'alerts:configure': await configureAlerts(message); break;
+      case 'dashboard:open': await chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html'), active: true }); break;
+      case 'accounts:refresh': await startQueue(false, false, 'manual', 'refresh'); break;
+      case 'history:clear':
+        await store(async () => { insights.history = []; await chrome.storage.local.set({ [INSIGHTS_KEY]: insights }); });
+        await publish(); break;
       case 'account:add': await addAccount(); break;
+      case 'account:manual':
+        if (typeof message.token !== 'string') fail('NO_TOKEN');
+        await manualAccount(message.token); break;
       case 'account:capture': await captureAccount(); break;
       case 'account:confirm':
         if (!accountId) fail('INVALID_MESSAGE');
         if (message.label !== undefined && typeof message.label !== 'string') fail('INVALID_MESSAGE');
-        await confirmAccount(accountId, message.label); break;
+        await confirmAccount(accountId, message.label);
+        break;
       case 'account:remove':
         if (!accountId) fail('INVALID_MESSAGE');
         await changeAccount(accountId, false, true); break;
       case 'account:toggle':
         if (!accountId || typeof message.enabled !== 'boolean') fail('INVALID_MESSAGE');
         await changeAccount(accountId, message.enabled); break;
+      case 'account:automation':
+        if (!accountId) fail('INVALID_MESSAGE');
+        await changeAutomation(accountId, message); break;
       case 'account:refresh':
       case 'checkin:run': {
         if (!accountId) fail('INVALID_MESSAGE');
@@ -537,6 +1019,17 @@
         if (result.kind === 'needs-login') fail('LOGIN_EXPIRED');
         break;
       }
+      case 'spin:resume': {
+        if (!accountId) fail('INVALID_MESSAGE');
+        const account = accountFor(accountId);
+        if (!account.spinEnabled) fail('DISABLED');
+        const result = await scheduleJob(accountId, 'resumeSpin');
+        if (result.kind === 'error') fail(account.error?.code || 'REQUEST_FAILED');
+        break;
+      }
+      case 'automation:wake':
+        if (message.accountId !== undefined && !accountId) fail('INVALID_MESSAGE');
+        await runAutomation(true); break;
       case 'queue:start': await startQueue(); break;
       case 'queue:stop': await stopQueue(); break;
       default: fail('INVALID_MESSAGE');
@@ -553,13 +1046,37 @@
   });
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === ALARM_NAME) void ready.then(() => {
-      if (!initializationFailed) return startQueue();
+      if (!initializationFailed) return runAutomation(true, 'reset');
     }).catch(() => {});
   });
   for (const event of [chrome.runtime.onInstalled, chrome.runtime.onStartup]) event.addListener(() => {
-    void ready.then(() => { if (!initializationFailed) return ensureAlarm(); }).catch(() => {});
+    void ready.then(() => {
+      if (!initializationFailed) return runAutomation(true, 'startup');
+    }).catch(() => {});
   });
-  chrome.tabs.onRemoved.addListener((tabId) => {
+  chrome.webRequest.onCompleted.addListener((details) => {
+    try {
+      const url = new URL(details.url);
+      if (details.initiator !== SITE_ORIGIN || details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 300
+        || url.origin !== SITE_ORIGIN || !['/api/v1/lottery', '/api/v1/user/checkin'].includes(url.pathname)
+        || details.method && details.method !== 'GET') return;
+      void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source'); }).catch(() => {});
+    } catch { /* Ignore malformed or non-source request metadata. */ }
+  }, { urls: [SITE_ORIGIN + '/api/v1/*'] });
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    const change = changes?.[METADATA_KEY];
+    if (areaName !== 'local' || !change) return;
+    const config = (value) => Array.isArray(value) ? value.map((item) => [
+      item?.accountId, item?.enabled === true, item?.spinEnabled === true, item?.resetTimezone,
+    ]) : [];
+    if (JSON.stringify(config(change.oldValue)) === JSON.stringify(config(change.newValue))) return;
+    void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source'); }).catch(() => {});
+  });
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (tabId < 0 || changeInfo.status !== 'complete' || !loginTab(tab)) return;
+    void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source'); }).catch(() => {});
+  });
+  for (const event of [chrome.tabs.onRemoved]) event.addListener((tabId) => {
     if (pending?.tabId === tabId) {
       pending = null;
       void store(() => chrome.storage.session.remove(PENDING_KEY)).then(publish).catch(() => {});

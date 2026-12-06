@@ -1,10 +1,37 @@
 # XingchiBot — biên bản kiểm tra
 
-MausBot kiểm tra ngày 27/11/2026 từ các tệp hiện có tại `E:\GitHub\xingchibot`.
-Thư mục không phải Git repository, nên chưa có SHA commit. Mã SHA-256 của gói
-bên dưới xác định chính xác bản được đối chiếu trong biên bản này.
+Bản ghi 0.1.0 dưới đây được lập ngày 27/11/2026 từ tệp lúc đó có tại `E:\GitHub\xingchibot`; thời điểm ghi nhận chưa có metadata Git. Với bản 0.2.0, source đang ở checkout Git có thay đổi chưa commit. SHA-256 của gói xác định chính xác artifact được xác minh trong từng bản ghi.
 
-## Kiểm tra trên máy
+## Bản 0.3.0 — 05/12/2026
+
+### Bằng chứng tự động và trình duyệt
+
+- `npm test`: **PASS — 124 bài**, 0 lỗi, 0 bỏ qua; test dùng ID/token tổng hợp, không gọi production.
+- `npm run check`: **PASS** — version package/manifest khớp 0.3.0, quyền bắt buộc không tăng, `notifications` là tùy chọn, mọi JavaScript runtime hợp lệ và tài nguyên đóng gói tồn tại.
+- `git diff --check`: **PASS**; quét các dòng runtime mới không thấy gán HTML động, eval/Function động hoặc credential hardcode theo các mẫu đã kiểm tra. Đây không phải chứng nhận bảo mật toàn diện.
+- **Chromium 153.0.8010.12, extension thật, profile thử nghiệm riêng: PASS — 25 kiểm tra.** Bao gồm thêm/xác nhận hai tài khoản bằng token tổng hợp, xóa ngay input token, mặc định không bật automation, mở dashboard từ popup, tìm/sắp xếp không gọi API, refresh-all chỉ GET và xử lý đủ tài khoản, số tổng hợp, badge native, cảnh báo mặc định tắt, giữ cài đặt chưa lưu, không có token trong state, journal, hủy/xác nhận xóa, không tràn trang ở 1440px/390px, không có lỗi JavaScript.
+- **Đóng hẳn tiến trình Chromium rồi mở lại cùng profile: PASS** — hai tài khoản vẫn kết nối, journal và cài đặt cảnh báo còn nguyên. Dashboard mở lại không gọi upstream. Không nhầm worker restart với browser restart.
+- API trong bài Chromium được thay bằng fixture tại `worker.fetch`; hostname production bị chặn. Kết quả này xác nhận luồng extension/storage/DOM, **không** xác nhận transport hoặc API Xingchi thật.
+- Script tái chạy: `tools/browser-smoke.py`; báo cáo và ba screenshot desktop/mobile/popup tại `research/evidence/v0.3-browser/` (evidence được gitignore, không vào ZIP).
+- Review code độc lập phát hiện hai lỗi thực ở đường phục hồi spin: nó có thể chạy điểm danh ngoài ý muốn; và một giá trị prize hoặc usage tuần có thể cho phép POST tiếp trước khi GET xác nhận allowance vé/ngày. Cả hai đã được tái hiện bằng test đỏ, sửa tại worker rồi chạy xanh; ba test bao phủ prize-index, prize-kind và usage-tuần với quota hàng ngày còn stale. Chưa coi báo cáo static ban đầu là review lại bản sửa cuối.
+
+### Artifact
+
+- `npm run package`: **PASS**; package dùng `tools/runtime-files.mjs` làm allowlist.
+- Kiểm tra ZIP độc lập bằng Python `zipfile`: **PASS** — đúng **13 entry**, CRC hợp lệ, từng entry khớp byte source, không có fixture credential tổng hợp; có đầy đủ dashboard, `insights.js` và PNG 128px.
+- Gói: `dist/XingchiBot-0.3.0.zip`, **51.175 bytes**.
+- SHA-256: `ffa050f50e9d3c3bfa2386f7199936fdd7c3a9f2b576b5e108c5633a814d3fde`.
+- Source chưa commit/push; không phát hành lên Chrome Web Store trong lượt này.
+
+### Giới hạn live và bước nghiệm thu còn lại
+
+- **NOT RUN:** thêm/làm mới tài khoản production trên bản 0.3.0; checkin thật, spin thật, hàng đợi hai tài khoản thật; popup thông báo desktop và quyền hệ điều hành thực tế. Các lượt production của bản cũ phía dưới không chứng minh bản 0.3.0.
+- Cập nhật ghi đè đúng thư mục đã nạp rồi bấm **Tải lại**, không gỡ extension. Giữ các công tắc tự động tắt để kiểm tra đọc trước.
+- Thêm/kết nối một tài khoản thật, đối chiếu ID và số liệu qua **Làm mới**; đóng Chrome hoàn toàn, mở lại và xác nhận tài khoản vẫn kết nối. 401/thu hồi phiên phải báo đăng nhập lại, không gọi đó là mất cấu hình.
+- Mở **Bảng tổng hợp · Nhật ký & cảnh báo**, kiểm tra **Làm mới tất cả** không claim/spin; đặt ngưỡng số dư để đối chiếu badge. Nếu muốn desktop, bật trực tiếp và cấp quyền Chrome/OS, đối chiếu giờ yên lặng.
+- Chỉ bật checkin/spin thật khi chủ tài khoản chủ động lựa chọn; kiểm tra nguồn trước khi tiếp tục một kết quả chưa rõ. Không suy luận test giả lập thành giao dịch thật thành công.
+
+## Bản 0.1.0 — Kiểm tra trên máy
 
 - `npm test`: **PASS** — 37 bài đạt, 0 bài lỗi, mã thoát 0.
 - `npm run check`: **PASS** — manifest MV3, quyền truy cập, phạm vi website,
@@ -46,3 +73,48 @@ mô phỏng để kết luận toàn bộ luồng thực tế đã đạt.
 - Người dùng đã đồng ý nạp source từ `E:\GitHub\xingchibot` vào Cent Browser để kiểm thử, với giới hạn không gửi điểm danh mới nếu đã nhận trong ngày.
 - Chưa cài được qua phiên điều khiển: CUA liệt kê cửa sổ Dashboard của Cent Browser nhưng từ chối gắn điều khiển do không khớp chủ sở hữu cửa sổ; phiên Chrome DevTools riêng chỉ có `about:blank`. Không có bằng chứng extension được nạp hoặc popup được mở.
 - Trạng thái extension live vẫn **NOT RUN**. Gói source đã kiểm tra vẫn sẵn sàng tại `dist/XingchiBot-0.1.0.zip`; việc xác minh luồng account-add cần tiếp tục khi có quyền điều khiển giao diện trình duyệt.
+
+## Bản sửa 0.1.1 — 30/11/2026
+
+### Nguyên nhân đã tái hiện và sửa
+
+- Cent Browser trên máy có `chrome.storage.session.setAccessLevel` nhưng không có `chrome.storage.local.setAccessLevel`. Bản 0.1.0 gọi cả hai nên khởi tạo thất bại. Bản sửa kiểm tra khả năng hỗ trợ trước khi gọi setter của local; bảo vệ session vẫn bắt buộc, không chuyển token sang local.
+- Mở `popup.html` trong tab riêng bị từ chối với `UNTRUSTED_SENDER` do kiểm tra `sender.tab`. Bản sửa xác minh đúng extension ID và chính xác URL `popup.html`, vẫn từ chối website, extension khác và các tài nguyên khác trong extension.
+- Bốn bài kiểm thử bổ sung bao phủ hai trường hợp tương thích, từ chối hoạt động khi thiếu bảo vệ session và giới hạn nguồn gửi. Đã tái hiện các bài lỗi trước khi sửa rồi kiểm tra lại sau khi sửa.
+
+### Kiểm tra trình duyệt
+
+- Cent Browser 5.2.1168.83, hồ sơ thử nghiệm riêng, chế độ headless: **PASS**. Nạp extension thật; chạy popup, tab đăng nhập, content script, xác minh ID, lưu tài khoản, làm mới và điểm danh với phản hồi API giả lập. Chạy lại sau khi đã nhận không tạo POST thứ hai. Không gọi API production trong bài thử này.
+- Chromium 153 headless, hồ sơ riêng: cùng luồng kiểm tra **PASS**, không lỗi JavaScript ở popup.
+- Cent Browser đang dùng: đã xác minh bản cài lấy source từ `E:\GitHub\xingchibot`, tải lại lên **0.1.1**, trạng thái **ENABLED**, không có lỗi manifest hoặc cảnh báo cài đặt.
+- Luồng live: **PASS** — mở giao diện extension, dùng phiên website đã đăng nhập để xác minh danh tính, xác nhận tài khoản và bấm Làm mới. Giao diện báo `Đã làm mới dữ liệu tài khoản.`, tài khoản đã kết nối, chưa điểm danh hôm nay, không báo hết phiên.
+- Tự điểm danh của tài khoản mới vẫn **tắt**; chưa gửi POST điểm danh trên tài khoản thật trong lần kiểm tra này. Lượt claim thật và hàng đợi nhiều tài khoản thật vẫn **NOT RUN**; không dùng kết quả giả lập để khẳng định các mục này đã kiểm thử live.
+
+## Bản 0.2.0 — 30/11/2026
+
+### Kiểm tra tự động
+
+- `npm test`: **PASS** — 83 bài đạt, 0 bài lỗi, mã thoát 0.
+- `npm run check`: **PASS** — manifest MV3, quyền tối thiểu, version khớp package, phạm vi origin và cú pháp JavaScript hợp lệ.
+- `npm run package`: **PASS** — tạo ZIP, kiểm tra đủ bảy mục và so byte từng mục với source.
+- Xác minh archive độc lập: **PASS** — đúng bảy entry, hash từng entry khớp source, không có credential tổng hợp trong artifact.
+- Review độc lập vùng reset/alarm, spin intent, phục hồi worker, UI trạng thái nested: **không thấy lỗi có thể tái hiện**.
+- Gói: `dist/XingchiBot-0.2.0.zip`, 27.729 bytes; SHA-256
+  `fa5a2f56e3d729bf526b7dbb3c4ad3037f4c102ef04c49ae242d569e57e7a690`.
+- Test dùng ID/token tổng hợp, không gọi API production. Phủ timestamp reset ISO hợp lệ/không hợp lệ, fallback timezone, lưu và phục hồi intent an toàn, queue và alarm, tùy chọn tài khoản, rotation khi hết việc/lỗi, giới hạn spin, nhập thủ công và bảo vệ secret.
+
+### Trạng thái live
+
+- Nạp bản 0.2.0 vào Chrome/Cent Browser: **NOT RUN** trong lượt cập nhật này.
+- Checkin thật và spin thật: **NOT RUN**. Không có kết luận thành công live từ mô phỏng.
+- Sự kiện website: worker chỉ nghe metadata GET hoàn tất từ origin Xingchi theo initiator/status/path cho phép; không đọc body/token.
+
+### Sửa trước khi release 0.2.0: phiên sống sót qua khởi động lại
+
+- **Triệu chứng người dùng báo:** đã thêm tài khoản, sang ngày hôm sau phải thêm lại.
+- **Nguyên nhân tái hiện:** token chỉ được lưu trong `chrome.storage.session`. Chrome xóa kho session khi trình duyệt thoát, nên mỗi lần mở Chrome extension mất phiên dù metadata (ID, nhãn, công tắc) vẫn còn trong `chrome.storage.local`. Test mô phỏng khởi động lại đã cố định hành vi cũ: trạng thái `needs-login` và token không tồn tại sau khi chỉ còn metadata.
+- **Sửa gốc:** token được lưu trong kho riêng của extension (`xingchi.token.*` trong `chrome.storage.local`) với access level `TRUSTED_CONTEXTS`, không nằm trong metadata, snapshot, broadcast hay log. Khi khởi động, token còn trong session của bản cũ được migrate một lần; bản bền hơn được ưu tiên, token session cũ bị xóa. Gỡ tài khoản, 401 và đổi danh tính vẫn xóa token. Trang web đã lưu cùng bearer token trong `localStorage` của mình, nên extension không tạo lớp rò rỉ mới; đánh đổi đã ghi trong README/DESIGN.
+- **Kiểm tra tự động:** `npm test` **PASS — 84 bài**, 0 lỗi. Thêm bài migration session→local và bài khởi động lại giữ phiên mà không cần đăng nhập lại; cập nhật các bài cũ để khẳng định token nằm đúng kho riêng và không lọt vào payload công khai. `npm run check` **PASS**.
+- **Chưa chạy live:** vẫn **NOT RUN** — cần cài bản mới, thêm một tài khoản, đóng Chrome hoàn toàn rồi mở lại: tài khoản phải hiện "Đã kết nối" và không phải thêm lại. Nếu trình duyệt vừa mở mà trang web đã thu hồi phiên, extension sẽ báo "Hết phiên" và cần đăng nhập một lần; đó là hành vi của trang, không phải mất cấu hình.
+- **Không dùng kết quả mô phỏng** để khẳng định checkin/spin thật thành công.
+- **Gói release:** `dist/XingchiBot-0.2.0.zip`, 28.425 bytes; SHA-256 `413bff90ee2c10a1bf16d50bade2a18780ae4c51fff3269d80e2313a7e3c79e2`. Kiểm tra độc lập: đúng 7 entry, từng file runtime khớp byte với source (`service-worker.js`, `popup.js`, `popup.html`, `popup.css`, `manifest.json`, `site-bridge.js`).

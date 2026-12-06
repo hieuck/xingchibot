@@ -3,10 +3,11 @@
 (() => {
   const byId = (id) => document.getElementById(id);
   const ui = {
-    feedback: byId('feedback'), accounts: byId('accounts'), template: byId('account-template'),
+    feedback: byId('feedback'), accounts: byId('accounts'), template: byId('account-template'), dashboard: byId('open-dashboard'),
     loading: byId('loading'), empty: byId('empty'), error: byId('connection-error'),
     count: byId('account-count'), enabledCount: byId('enabled-count'),
     add: byId('add-account'), capture: byId('capture-account'), retry: byId('retry'),
+    manualForm: byId('manual-form'), manualToken: byId('manual-token'), manualSubmit: byId('manual-submit'),
     candidate: byId('candidate-panel'), candidateTitle: byId('candidate-title'),
     candidateId: byId('candidate-id'), candidateEmail: byId('candidate-email'),
     candidateLabel: byId('candidate-label'), candidateForm: byId('candidate-form'),
@@ -25,6 +26,8 @@
   let sequence = 0;
   let readInFlight = null;
   let readAgain = false;
+  let wakeInFlight = null;
+  let lastWakeAt = 0;
 
   // Only known error codes become UI text; raw network errors can contain credentials.
   const errorMessages = {
@@ -38,13 +41,16 @@
     INVALID_PROFILE: 'Xingchi chưa trả về ID hợp lệ. Đăng nhập rồi xác minh lại.',
     BAD_RESPONSE: 'Chưa đọc được dữ liệu Xingchi. Dữ liệu thiếu được hiển thị bằng dấu —.',
     API_ERROR: 'Xingchi chưa hoàn tất yêu cầu. Một số dữ liệu có thể chưa tải được.',
-    REQUEST_FAILED: 'Chưa kết nối được Xingchi. Kiểm tra lại trạng thái trước khi thử điểm danh tiếp.',
-    TIMEOUT: 'Xingchi phản hồi quá lâu. Kiểm tra lại trạng thái trước khi thử điểm danh tiếp.',
+    REQUEST_FAILED: 'Chưa kết nối được Xingchi. Kiểm tra trạng thái trước khi thử điểm danh hoặc spin tiếp.',
+    TIMEOUT: 'Xingchi phản hồi quá lâu. Kiểm tra trạng thái trước khi thử điểm danh hoặc spin tiếp.',
     CANCELLED: 'Đã dừng các bước chưa gửi.',
     DISABLED: 'Bật điểm danh cho tài khoản này trước khi chạy.',
     CHECKIN_UNKNOWN: 'Chưa xác định được trạng thái điểm danh. Chưa gửi yêu cầu nhận thưởng.',
+    SPIN_UNKNOWN: 'Chưa xác định được số vé hoặc trạng thái spin. Không tự quay khi chưa rõ; kiểm tra trạng thái và lịch sử quay trước.',
+    SPIN_UNCERTAIN: 'Đã gửi lượt spin nhưng chưa rõ kết quả. Không tự gửi lại để tránh quay trùng. Kiểm tra lịch sử quay trước khi bấm Tiếp tục spin.',
     BUSY: 'Đang xử lý thao tác trước. Hãy đợi lượt hiện tại hoàn tất.',
-    NO_TOKEN: 'Chưa có phiên đăng nhập. Đăng nhập trên trang Xingchi rồi xác minh lại.',
+    NO_TOKEN: 'Chưa có access token hợp lệ. Dán token của phiên Xingchi hoặc đăng nhập trên trang rồi xác minh lại.',
+    INVALID_MESSAGE: 'Thông tin gửi chưa hợp lệ. Chỉ dán access token của phiên Xingchi rồi thử xác minh lại.',
     IDENTITY_MISMATCH: 'ID tài khoản đã thay đổi. Hãy xác minh lại trước khi tiếp tục.',
     RATE_LIMITED: 'Xingchi đang giới hạn yêu cầu. Hãy thử lại sau.',
     CHECKIN_ALREADY_CLAIMED: 'Tài khoản đã nhận điểm danh hôm nay.',
@@ -76,7 +82,7 @@
 
   function errorText(error) {
     const code = typeof error === 'string' ? error : error?.code;
-    return Object.hasOwn(errorMessages, code) ? errorMessages[code] : 'Chưa hoàn tất thao tác. Kiểm tra đăng nhập rồi thử lại; không tự gửi lại yêu cầu điểm danh.';
+    return Object.hasOwn(errorMessages, code) ? errorMessages[code] : 'Chưa hoàn tất thao tác. Kiểm tra đăng nhập và trạng thái; không tự gửi lại yêu cầu điểm danh hoặc spin khi chưa rõ kết quả.';
   }
 
   function acceptState(next) {
@@ -110,11 +116,13 @@
       try {
         const response = await send('state:get');
         if (!acceptState(response.state)) throw new Error('INVALID_STATE');
+        return true;
       } catch {
         connected = false;
         ui.loading.hidden = true;
         ui.error.hidden = false;
         render();
+        return false;
       } finally {
         readInFlight = null;
         if (readAgain) {
@@ -126,30 +134,69 @@
     return readInFlight;
   }
 
+  async function wakeAutomation() {
+    if (wakeInFlight) return wakeInFlight;
+    wakeInFlight = (async () => {
+      try {
+        if (!connected && !await readState()) return false;
+        lastWakeAt = Date.now();
+        const response = await send('automation:wake');
+        if (!response.state && !await readState()) return false;
+        return true;
+      } catch (error) {
+        feedback(errorText(error), 'error');
+        await readState();
+        return false;
+      }
+    })();
+    try {
+      return await wakeInFlight;
+    } finally {
+      wakeInFlight = null;
+    }
+  }
+
+  function wakeFromWindow() {
+    if (!connected || navigator.onLine === false || document.visibilityState === 'hidden'
+      || wakeInFlight || readInFlight || pendingActions.size > 0 || state.queue?.running
+      || state.accounts.some((account) => account.busy) || Date.now() - lastWakeAt < 1000) return;
+    void wakeAutomation();
+  }
+
   async function act(type, fields = {}, success = '') {
     const key = type === 'queue:stop' ? 'stop' : type === 'account:confirm' ? 'global' : fields.accountId || 'global';
-    if (pendingActions.has(key)) return;
+    if (pendingActions.has(key)) return false;
     pendingActions.add(key);
     feedback('Đang xử lý…');
     render();
     try {
       const response = await send(type, fields);
+      if (!response.state) await readState();
+      const shouldWake = type === 'account:toggle' || type === 'account:automation'
+        || type === 'account:confirm' || type === 'account:refresh';
+      const wakeOk = !shouldWake || await wakeAutomation();
       const account = state.accounts.find((item) => item.accountId === fields.accountId);
       const isJob = type === 'account:refresh' || type === 'checkin:run';
-      if (isJob && account?.lastResult?.kind === 'partial') feedback('Đã tải một phần dữ liệu. Các mục chưa đọc được hiển thị bằng dấu —.', 'info');
-      else if (isJob && account?.error) feedback(errorText(account.error), 'error');
-      else if (isJob && account?.lastResult?.kind === 'submitted-unverified') feedback('Đã gửi điểm danh nhưng chưa xác minh được kết quả. Kiểm tra lại trạng thái trước khi thử tiếp.', 'info');
-      else if (success) feedback(success, 'success');
-      else feedback('');
-      if (!response.state) await readState();
-      if (type === 'account:capture' && state.pending?.accountId) ui.candidateTitle.focus();
+      if (wakeOk) {
+        if (type === 'spin:resume' && account?.spinPending === true) feedback(errorMessages.SPIN_UNCERTAIN, 'error');
+        else if ((isJob || type === 'spin:resume') && account?.error) feedback(errorText(account.error), 'error');
+        else if (isJob && account?.lastResult?.kind === 'partial') feedback('Đã tải một phần dữ liệu. Các mục chưa đọc được hiển thị bằng dấu —.', 'info');
+        else if (isJob && account?.lastResult?.kind === 'submitted-unverified') feedback('Đã gửi điểm danh nhưng chưa xác minh được kết quả. Kiểm tra lại trạng thái trước khi thử tiếp.', 'info');
+        else if (success) feedback(success, 'success');
+        else feedback('');
+      }
+      if ((type === 'account:capture' || type === 'account:manual') && state.pending?.accountId) ui.candidateTitle.focus();
       if (type === 'account:confirm') byId('accounts-title').focus();
+      return true;
     } catch (error) {
       feedback(errorText(error), 'error');
       await readState();
+      return false;
     } finally {
       pendingActions.delete(key);
       render();
+      const refs = cards.get(fields.accountId);
+      if (type === 'spin:resume' && refs?.spinRecovery.hidden) refs.spinStatus.focus();
     }
   }
 
@@ -172,12 +219,31 @@
   function checkinState(account) {
     if (account.busy || pendingActions.has(account.accountId)) return ['Đang xử lý…', ''];
     const checkin = account.dashboard?.checkin;
+    const checkinResult = account.lastResult?.kind === 'submitted-unverified' || account.lastResult?.checkin?.kind === 'submitted-unverified';
     if (!hasSession(account)) return ['Đăng nhập lại để kiểm tra', 'warning'];
-    if (account.lastResult?.kind === 'submitted-unverified') return ['Đã gửi; chưa xác minh kết quả', 'warning'];
+    if (checkinResult) return ['Đã gửi; chưa xác minh kết quả', 'warning'];
     if (checkin?.enabled === false) return ['Trạm đã tắt điểm danh', ''];
     if (checkin?.claimed_today === true) return ['Đã nhận hôm nay', 'success'];
     if (checkin?.claimed_today === false) return ['Chưa nhận hôm nay', 'warning'];
     return ['Chưa có trạng thái điểm danh', ''];
+  }
+
+  function spinState(account) {
+    const result = account.lastSpinResult;
+    const completed = count(Number.isSafeInteger(result?.count) && result.count >= 0 ? result.count : null);
+    if (account.spinPending === true || result?.kind === 'uncertain') {
+      return [`Spin gần nhất: ${completed} lượt đã xác nhận · ? Kết quả chưa rõ, không tự thử lại.`, 'warning'];
+    }
+    switch (result?.kind) {
+      case 'spun': return [`Spin gần nhất: ${completed} lượt đã xác nhận.`, 'success'];
+      case 'no-tickets': return [`Spin gần nhất: ${completed} lượt đã xác nhận · hết vé.`, ''];
+      case 'daily-limit': return [`Spin gần nhất: ${completed} lượt đã xác nhận · đạt giới hạn hôm nay.`, ''];
+      case 'disabled': return ['Spin: đang tắt.', ''];
+      case 'error': return [`Spin gần nhất: ${completed} lượt đã xác nhận · có lỗi, kiểm tra trạng thái trước khi tiếp tục.`, 'error'];
+      default: return [account.spinEnabled === true
+        ? hasSession(account) ? 'Spin: chờ sự kiện kiểm tra vé.' : 'Spin: kết nối lại để kiểm tra vé.'
+        : 'Spin: tự động đang tắt.', ''];
+    }
   }
 
   function makeCard(accountId) {
@@ -186,6 +252,9 @@
     const refs = {
       card, label: find('.account-label'), email: find('.account-email'), id: find('.account-id'),
       login: find('.login-status'), checkin: find('.checkin-status'), updated: find('.updated-at'),
+      spinStatus: find('.spin-status'), spinEnable: find('.account-spin-enable'),
+      timezone: find('.reset-timezone'), resetNote: find('.reset-note'), nextCheckin: find('.next-checkin'),
+      spinRecovery: find('.spin-recovery'), spinRecoveryNote: find('.spin-recovery-note'), resumeSpin: find('.resume-spin'),
       error: find('.account-error'), balance: find('.balance'), cost: find('.cost'),
       dedicated: find('.dedicated'), quota: find('.quota'), spins: find('.spins'), boxes: find('.boxes'),
       note: find('.data-note'), enable: find('.account-enable'), refresh: find('.refresh-account'),
@@ -194,8 +263,21 @@
     };
     refs.label.id = `account-heading-${++sequence}`;
     find('article').setAttribute('aria-labelledby', refs.label.id);
+    refs.resetNote.id = `reset-note-${sequence}`;
+    refs.timezone.setAttribute('aria-describedby', refs.resetNote.id);
+    refs.spinRecoveryNote.id = `spin-recovery-note-${sequence}`;
+    refs.resumeSpin.setAttribute('aria-describedby', refs.spinRecoveryNote.id);
     refs.enable.addEventListener('change', () => {
       void act('account:toggle', { accountId, enabled: refs.enable.checked });
+    });
+    refs.spinEnable.addEventListener('change', () => {
+      void act('account:automation', { accountId, spinEnabled: refs.spinEnable.checked });
+    });
+    refs.timezone.addEventListener('change', () => {
+      void act('account:automation', { accountId, resetTimezone: refs.timezone.value }, 'Đã cập nhật mốc đổi ngày.');
+    });
+    refs.resumeSpin.addEventListener('click', () => {
+      void act('spin:resume', { accountId }, 'Đã kiểm tra lại và tiếp tục spin. Xem trạng thái quay của tài khoản.');
     });
     refs.refresh.addEventListener('click', () => { void act('account:refresh', { accountId }, 'Đã làm mới dữ liệu tài khoản.'); });
     refs.run.addEventListener('click', () => { void act('checkin:run', { accountId }, 'Đã xử lý lượt kiểm tra. Xem trạng thái điểm danh của tài khoản.'); });
@@ -226,6 +308,13 @@
     const [checkin, checkinTone] = checkinState(account);
     refs.checkin.textContent = checkin;
     refs.checkin.dataset.tone = checkinTone;
+    const [spin, spinTone] = spinState(account);
+    refs.spinStatus.textContent = spin;
+    refs.spinStatus.dataset.tone = spinTone;
+    const nextDate = typeof account.nextCheckinAt === 'string' ? new Date(account.nextCheckinAt) : null;
+    refs.nextCheckin.hidden = account.enabled !== true;
+    refs.nextCheckin.textContent = nextDate && Number.isFinite(nextDate.getTime())
+      ? `Điểm danh kế tiếp: ${time.format(nextDate)} (giờ thiết bị).` : 'Chưa có lịch điểm danh kế tiếp.';
     const stamp = account.lastCheckedAt;
     const date = typeof stamp === 'string' || typeof stamp === 'number' ? new Date(stamp) : null;
     refs.updated.textContent = date && Number.isFinite(date.getTime()) ? `Kiểm tra ${time.format(date)}` : 'Chưa kiểm tra';
@@ -237,7 +326,11 @@
     const dedicated = dashboard.dedicatedBalance || {};
     const rebate = dashboard.welfare?.rebate;
     refs.balance.textContent = amount(profile.balance);
-    refs.cost.textContent = amount(dashboard.usage?.actual_cost);
+    const usageAt = typeof account.usageCheckedAt === 'string' ? new Date(account.usageCheckedAt) : null;
+    const today = new Date();
+    const currentUsage = usageAt && usageAt.getFullYear() === today.getFullYear()
+      && usageAt.getMonth() === today.getMonth() && usageAt.getDate() === today.getDate();
+    refs.cost.textContent = amount(currentUsage ? dashboard.usage?.actual_cost : null);
     refs.dedicated.textContent = dedicated.enabled === false ? 'Tắt tại trạm' : amount(dedicated.balance);
     refs.quota.textContent = rebate?.enabled === false ? 'Tắt tại trạm' : amount(rebate?.rebated);
     refs.spins.textContent = dashboard.lottery?.enabled === false ? 'Tắt tại trạm' : count(dashboard.lottery?.available_tickets);
@@ -253,7 +346,17 @@
     refs.card.setAttribute('aria-busy', String(busy));
     refs.enable.checked = account.enabled === true;
     refs.enable.disabled = !connected || pendingActions.has(account.accountId);
-    refs.enable.setAttribute('aria-label', `Tự điểm danh mỗi 60 phút cho ${name}, ID ${account.accountId}`);
+    refs.enable.setAttribute('aria-label', `Tự điểm danh hằng ngày cho ${name}, ID ${account.accountId}`);
+    refs.spinEnable.checked = account.spinEnabled === true;
+    refs.spinEnable.disabled = !connected || pendingActions.has(account.accountId);
+    refs.spinEnable.setAttribute('aria-label', `Tự spin khi có vé cho ${name}, ID ${account.accountId}`);
+    refs.timezone.value = ['Asia/Shanghai', 'Asia/Ho_Chi_Minh', 'UTC'].includes(account.resetTimezone)
+      ? account.resetTimezone : 'Asia/Shanghai';
+    refs.timezone.disabled = !connected || pendingActions.has(account.accountId);
+    refs.timezone.setAttribute('aria-label', `Mốc đổi ngày cho ${name}, ID ${account.accountId}`);
+    refs.spinRecovery.hidden = account.spinPending !== true || account.spinEnabled !== true;
+    refs.resumeSpin.disabled = !connected || !hasSession(account) || busy || queueBusy;
+    refs.resumeSpin.setAttribute('aria-label', `Tiếp tục spin cho ${name}, ID ${account.accountId}, sau khi kiểm tra lịch sử quay`);
     refs.refresh.disabled = !connected || !hasSession(account) || busy || queueBusy;
     refs.refresh.setAttribute('aria-label', `Làm mới ${name}, ID ${account.accountId}`);
     refs.run.disabled = !connected || !hasSession(account) || busy || queueBusy || account.enabled !== true || dashboard.checkin?.enabled === false;
@@ -304,7 +407,7 @@
       renderAccount(account, refs);
       if (ui.accounts.children[index] !== refs.card) ui.accounts.insertBefore(refs.card, ui.accounts.children[index] || null);
     });
-    const enabled = accounts.filter((account) => account.enabled === true);
+    const enabled = accounts.filter((account) => account.enabled === true || account.spinEnabled === true);
     const runnable = enabled.filter(hasSession);
     const globalBusy = pendingActions.has('global');
     const busyAccounts = accounts.filter((account) => account.busy);
@@ -313,9 +416,12 @@
     ui.accounts.setAttribute('aria-busy', String(!connected));
     ui.empty.hidden = !connected || accounts.length > 0;
     ui.count.textContent = `${integer.format(accounts.length)} tài khoản`;
-    ui.enabledCount.textContent = `${integer.format(enabled.length)} đã bật`;
+    ui.enabledCount.textContent = `${integer.format(enabled.length)} bật tự động`;
+    ui.dashboard.disabled = !connected || globalBusy;
     ui.add.disabled = !connected || globalBusy;
     ui.capture.disabled = !connected || globalBusy;
+    ui.manualToken.disabled = !connected || globalBusy;
+    ui.manualSubmit.disabled = !connected || globalBusy;
     ui.start.disabled = !connected || globalBusy || running || runnable.length === 0;
     ui.stop.disabled = !connected || pendingActions.has('stop') || !running || stopping;
     ui.queueBadge.textContent = running ? stopping ? 'Đang dừng' : 'Đang chạy' : 'Đang nghỉ';
@@ -326,14 +432,28 @@
       ? stopping
         ? 'Đã yêu cầu dừng. Chờ lượt đang xử lý kết thúc.'
         : state.queue?.running
-          ? current ? `Đang xử lý ${text(current.label, `ID ${current.accountId}`)}. Các tài khoản chạy lần lượt.` : 'Đang xử lý lần lượt các tài khoản đã bật.'
+          ? state.queue.mode === 'refresh' ? 'Đang làm mới lần lượt dữ liệu tài khoản (chỉ đọc, không điểm danh/spin).' : current ? `Đang xử lý ${text(current.label, `ID ${current.accountId}`)}. Điểm danh rồi spin theo lựa chọn, tự chuyển tài khoản tiếp theo.` : 'Đang xử lý lần lượt các tài khoản đã bật; tự chuyển tài khoản sau điểm danh và spin.'
           : currentManual ? `Đang xử lý ${text(currentManual.label, `ID ${currentManual.accountId}`)}.` : 'Đang xử lý tài khoản.'
-      : `${integer.format(runnable.length)} tài khoản đã bật và có phiên đăng nhập. Chỉ nhận nếu chưa điểm danh hôm nay.`;
+      : `${integer.format(runnable.length)} tài khoản bật điểm danh và/hoặc spin, có phiên đăng nhập. Chỉ điểm danh khi chưa nhận, spin bằng vé sẵn có rồi tự chuyển tài khoản; bỏ qua tài khoản hết phiên.`;
     renderCandidate();
   }
 
+  ui.dashboard.addEventListener('click', () => { void act('dashboard:open'); });
   ui.add.addEventListener('click', () => { void act('account:add', {}, 'Đã mở trang đăng nhập Xingchi. Đăng nhập rồi quay lại bấm Xác minh đăng nhập.'); });
   ui.capture.addEventListener('click', () => { void act('account:capture', {}, 'Đã xác minh. Kiểm tra ID và email trước khi thêm.'); });
+  ui.manualForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const token = ui.manualToken.value.trim();
+    ui.manualToken.value = '';
+    ui.manualToken.setCustomValidity('');
+    if (!token) {
+      ui.manualToken.setCustomValidity('Dán access token của phiên Xingchi, không nhập mật khẩu.');
+      ui.manualToken.reportValidity();
+      return;
+    }
+    void act('account:manual', { token }, 'Đã xác minh token. Kiểm tra ID và email trước khi xác nhận thêm.');
+  });
+  ui.manualToken.addEventListener('input', () => ui.manualToken.setCustomValidity(''));
   ui.candidateForm.addEventListener('submit', (event) => {
     event.preventDefault();
     const label = ui.candidateLabel.value.trim();
@@ -342,12 +462,12 @@
       ui.candidateLabel.reportValidity();
       return;
     }
-    if (candidateId) void act('account:confirm', { accountId: candidateId, label }, 'Đã kết nối tài khoản. Kiểm tra cờ điểm danh trước khi chạy.');
+    if (candidateId) void act('account:confirm', { accountId: candidateId, label }, 'Đã kết nối tài khoản. Kiểm tra lựa chọn điểm danh và spin trước khi chạy.');
   });
   ui.candidateLabel.addEventListener('input', () => ui.candidateLabel.setCustomValidity(''));
-  ui.start.addEventListener('click', () => { void act('queue:start', {}, 'Đã bắt đầu hàng đợi cho các tài khoản đã bật.'); });
+  ui.start.addEventListener('click', () => { void act('queue:start', {}, 'Đã bắt đầu hàng đợi điểm danh/spin theo lựa chọn từng tài khoản.'); });
   ui.stop.addEventListener('click', () => { void act('queue:stop', {}, 'Đã yêu cầu dừng các lượt chưa gửi.'); });
-  ui.retry.addEventListener('click', () => { ui.loading.hidden = false; ui.error.hidden = true; void readState(); });
+  ui.retry.addEventListener('click', () => { ui.loading.hidden = false; ui.error.hidden = true; void wakeAutomation(); });
   document.addEventListener('keydown', (event) => {
     if (event.key !== 'Escape' || !removingId) return;
     const refs = cards.get(removingId);
@@ -363,5 +483,7 @@
       }
     });
   }
-  void readState();
+  window.addEventListener('online', wakeFromWindow);
+  window.addEventListener('focus', wakeFromWindow);
+  void wakeAutomation();
 })();
