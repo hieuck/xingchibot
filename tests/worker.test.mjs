@@ -1840,3 +1840,92 @@ test('account:switch keeps the current source route instead of forcing /dashboar
     assert.equal(state.accounts[0].lastBlindBoxResult.kind, 'uncertain');
     assert.ok(state.accounts[0].blindBoxDay !== null, 'Does not retry the rest of the day after an ambiguous result');
   });
+test('re-login on an expired account reuses a valid source tab and reconnects with its token', async () => {
+  const h = await harness();
+  await h.add(201, 'synthetic-token-201', undefined, true);
+  assert.equal((await h.state()).accounts[0].status, 'ready');
+
+  // Invalidate the stored token so the account needs to sign in again.
+  h.profiles.delete('synthetic-token-201');
+  await h.send({ type: 'account:refresh', accountId: '201' });
+  await h.idle();
+  const expired = (await h.state()).accounts[0];
+  assert.equal(expired.status, 'expired', 'Account is expired after the token was invalidated');
+  assert.equal(h.chrome.storage.local.data[tokenKey('201')], undefined, 'Stored token is cleared when login expires');
+
+  // A source page for the same account now holds a fresh session.
+  await h.chrome.tabs.create({ url: 'https://xingchiapi.com/dashboard' });
+  const sourceTab = [...h.tabs.values()].find((tab) => tab.url === 'https://xingchiapi.com/dashboard');
+  sourceTab.token = 'synthetic-token-202';
+  sourceTab.refreshToken = 'synthetic-refresh-202';
+  h.profiles.set('synthetic-token-202', { id: 201, username: 'Synthetic 201', email: 'synthetic-201@example.invalid', balance: 10, token: 'server-echo-secret' });
+  const tabsBefore = h.tabs.size;
+
+  await h.send({ type: 'account:relogin', accountId: '201' });
+  await h.idle();
+  const state = await h.state();
+  assert.equal(state.accounts[0].status, 'ready', 'Reconnected without a login tab');
+  assert.equal(h.chrome.storage.local.data[tokenKey('201')], 'synthetic-token-202', 'Persists the source tab session token');
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.201'], 'synthetic-refresh-202', 'Persists the source tab refresh token');
+  assert.equal(h.tabs.size, tabsBefore, 'Does not open a login tab when a source tab works');
+});
+
+test('re-login with no usable source tab opens a clean login tab for the account', async () => {
+  const h = await harness();
+  await h.add(202, 'synthetic-token-202', undefined, true);
+
+  // No source page holds a usable session for this account.
+  h.profiles.delete('synthetic-token-202');
+  await h.send({ type: 'account:refresh', accountId: '202' });
+  await h.idle();
+  assert.equal((await h.state()).accounts[0].status, 'expired', 'Account is expired');
+
+  const beforeIds = new Set([...h.tabs.keys()]);
+  const result = await h.send({ type: 'account:relogin', accountId: '202' });
+  await h.idle();
+  assert.equal(result.ok, true, 'Relogin request succeeded');
+  const opened = [...h.tabs.values()].filter((tab) => !beforeIds.has(tab.id));
+  assert.equal(opened.length, 1, 'Opens exactly one new tab');
+  assert.equal(opened[0].url, 'https://xingchiapi.com/login', 'The new tab is a clean login page');
+  assert.equal(opened[0].store.has('auth_token'), false, 'The login tab starts without a stale session');
+  const state = await h.state();
+  assert.equal(state.accounts[0].status, 'expired', 'Account still needs a login until the user signs in');
+});
+
+test('re-login on a ready account does nothing', async () => {
+  const h = await harness();
+  await h.add(203, 'synthetic-token-203', undefined, true);
+  const tabsBefore = h.tabs.size;
+  const result = await h.send({ type: 'account:relogin', accountId: '203' });
+  await h.idle();
+  assert.equal(h.tabs.size, tabsBefore, 'Does not open a tab for a ready account');
+  const state = await h.state();
+  assert.equal(state.accounts[0].status, 'ready', 'Ready account stays ready');
+  assert.equal(h.chrome.storage.local.data[tokenKey('203')], 'synthetic-token-203', 'Stored token is untouched');
+});
+test('a re-login target ignores a bridge login for a different account', async () => {
+  const h = await harness();
+  await h.add(202, 'synthetic-token-202', undefined, true);
+  h.profiles.delete('synthetic-token-202');
+  await h.send({ type: 'account:refresh', accountId: '202' });
+  await h.idle();
+  assert.equal((await h.state()).accounts[0].status, 'expired', 'Account is expired');
+
+  // Start a re-login with no usable source tab: this sets the re-login target and opens a login tab.
+  await h.send({ type: 'account:relogin', accountId: '202' });
+  await h.idle();
+  assert.equal((await h.state()).accounts[0].status, 'expired', 'Still expired awaiting the target sign-in');
+
+  // The bridge sees a login for a DIFFERENT account (999) while 202 is the re-login target.
+  h.profiles.set('synthetic-token-999', { id: 999, username: 'Synthetic 999', email: 'synthetic-999@example.invalid', balance: 1, token: 'server-echo-secret' });
+  await h.dispatch({ type: 'site:token-detected', token: 'synthetic-token-999', refreshToken: 'synthetic-refresh-999' });
+  // Wait until the auto-detect verification for the foreign token has run (it stops at the guard).
+  for (let i = 0; i < 400; i++) {
+    if (h.requests.some((r) => r.path === '/user/profile' && r.token === 'synthetic-token-999')) break;
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  await new Promise((r) => setTimeout(r, 30));
+  const after = await h.state();
+  assert.equal(after.accounts[0].status, 'expired', 'Target account 202 is not reconnected by a foreign login');
+  assert.equal(after.accounts.some((a) => a.accountId === '999'), false, 'Foreign account 999 is not added during a re-login');
+});

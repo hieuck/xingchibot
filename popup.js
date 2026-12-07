@@ -278,7 +278,7 @@
       error: find('.account-error'), balance: find('.balance'), cost: find('.cost'),
       dedicated: find('.dedicated'), quota: find('.quota'), spins: find('.spins'), boxes: find('.boxes'),
       note: find('.data-note'), enable: find('.account-enable'), refresh: find('.refresh-account'),
-      run: find('.run-checkin'), remove: find('.remove-account'), prompt: find('.remove-prompt'),
+      run: find('.run-checkin'), remove: find('.remove-account'), prompt: find('.remove-prompt'), relogin: find('.relogin-account'),
       confirmRemove: find('.confirm-remove'), cancelRemove: find('.cancel-remove'),
       toggle: find('.account-toggle'), details: find('.account-details'),
       switch: find('.account-switch'), collapsedBalance: find('.account-collapsed-balance'),
@@ -305,6 +305,7 @@
       void act('spin:resume', { accountId }, 'Đã kiểm tra lại và tiếp tục spin. Xem trạng thái quay của tài khoản.');
     });
     refs.refresh.addEventListener('click', () => { void act('account:refresh', { accountId }, 'Đã làm mới dữ liệu tài khoản.'); });
+    refs.relogin.addEventListener('click', () => { void act('account:relogin', { accountId }, 'Đã xử lý đăng nhập lại — kiểm tra trang nguồn.'); });
     refs.run.addEventListener('click', () => { void act('checkin:run', { accountId }, 'Đã xử lý lượt kiểm tra. Xem trạng thái điểm danh của tài khoản.'); });
     refs.remove.addEventListener('click', () => {
       removingId = accountId;
@@ -392,6 +393,9 @@
     refs.resumeSpin.disabled = !connected || !hasSession(account) || busy || queueBusy;
     refs.resumeSpin.setAttribute('aria-label', `Tiếp tục spin cho ${name}, ID ${account.accountId}, sau khi kiểm tra lịch sử quay`);
     refs.refresh.disabled = !connected || !hasSession(account) || busy || queueBusy;
+    const needsRelogin = account.status === 'expired' || account.status === 'needs-login' || account.status === 'identity-mismatch';
+    refs.relogin.hidden = !needsRelogin;
+    refs.relogin.disabled = !connected || busy || queueBusy;
     refs.refresh.setAttribute('aria-label', `Làm mới ${name}, ID ${account.accountId}`);
     refs.run.disabled = !connected || !hasSession(account) || busy || queueBusy || account.enabled !== true || dashboard.checkin?.enabled === false;
     refs.run.setAttribute('aria-label', `Kiểm tra & điểm danh ${name}, ID ${account.accountId}`);

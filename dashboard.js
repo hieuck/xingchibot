@@ -293,6 +293,13 @@
         }
 
     const actions = element('div', 'account-actions');
+    const needsRelogin = ['expired', 'needs-login', 'identity-mismatch'].includes(account.status);
+    if (needsRelogin) {
+      const relogin = element('button', 'button', 'Đăng nhập lại');
+      relogin.type = 'button';
+      relogin.addEventListener('click', () => { void perform('account:relogin', { accountId: account.accountId }, 'Đã xử lý đăng nhập lại — kiểm tra trang nguồn.'); });
+      actions.append(relogin);
+    }
     const refresh = element('button', 'button', 'Làm mới');
     refresh.type = 'button';
     refresh.disabled = !connected || pendingActions.size > 0 || account.busy === true || account.status !== 'ready';

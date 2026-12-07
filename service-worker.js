@@ -80,6 +80,7 @@ importScripts('insights.js');
   let registerProgress = null;
   let captureBusy = false;
   let confirmationBusy = false;
+  let reloginTarget = null;
   let workTail = Promise.resolve();
   let storageTail = Promise.resolve();
   let alarmTail = Promise.resolve();
@@ -731,6 +732,7 @@ importScripts('insights.js');
     captureBusy = true;
     try {
       const identity = identityOf(await request('/user/profile', token), token);
+      if (reloginTarget != null && identity.id !== reloginTarget) return;
       const existing = accounts.get(identity.id);
       if (existing) {
         // Reconnect existing account with new token.
@@ -743,6 +745,7 @@ importScripts('insights.js');
         await saveMetadata();
         await recordActivity({ accountId: identity.id, action: 'connection', outcome: 'reconnected', source: 'auto-detect' });
         await ensureAlarm(); await publish();
+        if (reloginTarget != null) reloginTarget = null;
       } else if (pending?.autoConfirm) {
         // Auto-confirm in "add flow": directly add account without user confirmation
         accounts.set(identity.id, {
@@ -875,6 +878,48 @@ importScripts('insights.js');
     } finally { confirmationBusy = false; }
   }
 
+  async function reconnectSession(accountId, token, refreshToken, identity) {
+    const account = accounts.get(accountId);
+    if (!account) return;
+    account.revision = ++revisionSequence;
+    account.controller?.abort();
+    await saveSession(accountId, token, refreshToken);
+    account.status = 'ready';
+    account.identity = identity;
+    account.error = null;
+    await saveMetadata();
+    await recordActivity({ accountId, action: 'connection', outcome: 'reconnected', source: 'manual' });
+    await ensureAlarm(); await publish();
+  }
+
+  async function reloginAccount(accountId) {
+    if (captureBusy || confirmationBusy) fail('BUSY');
+    const account = accounts.get(accountId);
+    if (!account) fail('UNKNOWN_ACCOUNT');
+    if (account.status === 'ready') return { alreadyConnected: true };
+    captureBusy = true;
+    try {
+      const sourceTabs = (await chrome.tabs.query({ url: `${SITE_ORIGIN}/*` }))
+        .filter((tab) => tab.status === 'complete' && !isAuthPageUrl(tab.url));
+      for (const tab of sourceTabs) {
+        const nonce = crypto.randomUUID();
+        const captured = await chrome.tabs.sendMessage(tab.id, { type: 'site:capture', nonce }, { frameId: 0 });
+        if (!captured?.ok || captured.nonce !== nonce || !validToken(captured.token)) continue;
+        const identity = identityOf(await request('/user/profile', captured.token), captured.token);
+        if (identity.id !== accountId) continue;
+        await reconnectSession(accountId, captured.token, validToken(captured.refreshToken) ? captured.refreshToken : null, identity);
+        return { reconnected: true };
+      }
+      const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
+      await waitForTabComplete(tab.id);
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } }).catch(() => {});
+      await chrome.tabs.reload(tab.id).catch(() => {});
+      reloginTarget = accountId;
+      await publish();
+      return { openedLogin: true, tabId: tab.id };
+    } finally { captureBusy = false; }
+  }
+
   function accountFor(accountId) {
     const account = accounts.get(accountId);
     if (!account) fail('UNKNOWN_ACCOUNT');
@@ -889,6 +934,7 @@ importScripts('insights.js');
       accounts.delete(accountId);
       await saveInsights();
       await clearToken(accountId);
+      if (reloginTarget === accountId) reloginTarget = null;
       if (pending?.accountId === accountId) {
         pending = null;
         await store(() => chrome.storage.session.remove(PENDING_KEY));
@@ -1351,6 +1397,9 @@ importScripts('insights.js');
       case 'account:switch':
         if (!accountId) fail('INVALID_MESSAGE');
         await switchSourceAccount(accountId); break;
+      case 'account:relogin':
+        if (!accountId) fail('INVALID_MESSAGE');
+        await reloginAccount(accountId); break;
       case 'account:refresh':
       case 'checkin:run': {
         if (!accountId) fail('INVALID_MESSAGE');
