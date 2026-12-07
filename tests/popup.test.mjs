@@ -401,3 +401,44 @@ test('collapsed card shows the compact balance and restores the full balance on 
   assert.equal(details.hidden, false);
   assert.equal(collapsed.hidden, true);
 });
+test('switch button labels and actions follow the account login state', async () => {
+  // Đã kết nối -> Chuyển tài khoản / account:switch
+  const ready = popup({ initial: baseState([readyAccount({ accountId: '42' })]) });
+  await flush();
+  let button = ready.el('accounts').children[0].querySelector('.account-switch');
+  assert.equal(button.textContent, 'Chuyển tài khoản');
+  assert.equal(button.dataset.action, 'switch');
+  button.dispatch('click');
+  await flush();
+  assert.deepEqual(ready.messages.find((m) => m.type === 'account:switch'), { type: 'account:switch', accountId: '42' });
+
+  // Cần đăng nhập lại -> Đăng nhập lại / account:relogin, KHÔNG bao giờ account:switch
+  for (const status of ['expired', 'needs-login', 'identity-mismatch']) {
+    const app = popup({ initial: baseState([readyAccount({ accountId: '42', status })]) });
+    await flush();
+    const card = app.el('accounts').children[0];
+    const button = card.querySelector('.account-switch');
+    assert.equal(button.textContent, 'Đăng nhập lại', `${status}: nhãn`);
+    assert.equal(button.dataset.action, 'relogin', `${status}: hành động`);
+    button.dispatch('click');
+    await flush();
+    assert.deepEqual(app.messages.find((m) => m.type === 'account:relogin'), { type: 'account:relogin', accountId: '42' }, `${status}: gửi account:relogin`);
+    assert.equal(app.messages.some((m) => m.type === 'account:switch'), false, `${status}: không được account:switch`);
+  }
+});
+
+test('switch button returns to Chuyển tài khoản once the account reconnects', async () => {
+  const app = popup({ initial: baseState([readyAccount({ accountId: '42', status: 'expired' })]) });
+  await flush();
+  const button = app.el('accounts').children[0].querySelector('.account-switch');
+  assert.equal(button.textContent, 'Đăng nhập lại');
+  // Đăng nhập lại thành công -> popup nhận state ready và cập nhật lại nút.
+  app.publish(baseState([readyAccount({ accountId: '42', status: 'ready' })]));
+  await flush();
+  assert.equal(button.textContent, 'Chuyển tài khoản');
+  assert.equal(button.dataset.action, 'switch');
+  button.dispatch('click');
+  await flush();
+  assert.deepEqual(app.messages.find((m) => m.type === 'account:switch'), { type: 'account:switch', accountId: '42' });
+  assert.equal(app.messages.some((m) => m.type === 'account:relogin'), false);
+});
