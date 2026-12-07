@@ -903,10 +903,19 @@ importScripts('insights.js');
         .filter((tab) => tab.status === 'complete' && !isAuthPageUrl(tab.url));
       for (const tab of sourceTabs) {
         const nonce = crypto.randomUUID();
-        const captured = await chrome.tabs.sendMessage(tab.id, { type: 'site:capture', nonce }, { frameId: 0 });
-        if (!captured?.ok || captured.nonce !== nonce || !validToken(captured.token)) continue;
-        const identity = identityOf(await request('/user/profile', captured.token), captured.token);
-        if (identity.id !== accountId) continue;
+        let captured = null;
+        let identity = null;
+        try {
+          captured = await chrome.tabs.sendMessage(tab.id, { type: 'site:capture', nonce }, { frameId: 0 });
+          if (captured?.ok && captured.nonce === nonce && validToken(captured.token)) {
+            identity = identityOf(await request('/user/profile', captured.token), captured.token);
+          }
+        } catch {
+          // Tab nguồn hết phiên/lỗi (ví dụ site trả 401 với token cũ): bỏ qua, thử tab
+          // khác thay vì hủy cả lượt đăng nhập lại.
+          identity = null;
+        }
+        if (!identity || identity.id !== accountId) continue;
         await reconnectSession(accountId, captured.token, validToken(captured.refreshToken) ? captured.refreshToken : null, identity);
         return { reconnected: true };
       }

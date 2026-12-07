@@ -1929,3 +1929,64 @@ test('a re-login target ignores a bridge login for a different account', async (
   assert.equal(after.accounts[0].status, 'expired', 'Target account 202 is not reconnected by a foreign login');
   assert.equal(after.accounts.some((a) => a.accountId === '999'), false, 'Foreign account 999 is not added during a re-login');
 });
+test('re-login never logs in for the user: it waits, then reconnects after the user signs in', async () => {
+  const h = await harness();
+  await h.add(205, 'synthetic-token-205', undefined, true);
+
+  // Expire the account with no usable source tab -> re-login must open a clean /login and stop.
+  h.profiles.delete('synthetic-token-205');
+  await h.send({ type: 'account:refresh', accountId: '205' });
+  await h.idle();
+  assert.equal((await h.state()).accounts[0].status, 'expired');
+
+  const loginTabsBefore = [...h.tabs.values()].filter((t) => t.url === 'https://xingchiapi.com/login').length;
+  await h.send({ type: 'account:relogin', accountId: '205' });
+  await h.idle();
+
+  // The extension only opens a clean /login tab; it does NOT sign in or touch credentials.
+  const loginTabs = [...h.tabs.values()].filter((t) => t.url === 'https://xingchiapi.com/login');
+  assert.equal(loginTabs.length, loginTabsBefore + 1, 'Opens exactly one /login tab for the user');
+  const loginTab = loginTabs.reduce((a, b) => (b.id > a.id ? b : a));
+  assert.equal(loginTab.store.has('auth_token'), false, 'Login tab starts with no session — nothing was signed in or injected');
+  assert.equal((await h.state()).accounts[0].status, 'expired', 'Still waiting for the user (the extension did not log in)');
+
+  // The USER signs in manually on that tab; the site creates the session.
+  loginTab.token = 'synthetic-token-205-new';
+  loginTab.refreshToken = 'synthetic-refresh-205-new';
+  h.profiles.set('synthetic-token-205-new', { id: 205, username: 'Synthetic 205', email: 'synthetic-205@example.invalid', balance: 10, token: 'server-echo-secret' });
+
+  // The content script reports the login the user just did; the extension only detects + reconnects.
+  h.dispatch({ type: 'site:token-detected', token: 'synthetic-token-205-new', refreshToken: 'synthetic-refresh-205-new' });
+
+  let state = null;
+  for (let i = 0; i < 400 && (!state || state.accounts[0].status !== 'ready'); i += 1) {
+    await new Promise((r) => setTimeout(r, 5));
+    state = await h.state();
+  }
+  assert.equal(state.accounts[0].status, 'ready', 'Reconnected after the user logged in');
+  assert.equal(h.chrome.storage.local.data[tokenKey('205')], 'synthetic-token-205-new', 'Persists the token from the user login');
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.205'], 'synthetic-refresh-205-new', 'Persists the refresh token from the user login');
+});
+
+test('re-login skips a stale source tab and falls back to opening /login instead of failing', async () => {
+  const h = await harness();
+  await h.add(206, 'synthetic-token-206', undefined, true);
+
+  // A source tab holds a stale token (well-formed but rejected with 401).
+  await h.chrome.tabs.create({ url: 'https://xingchiapi.com/dashboard' });
+  const staleTab = [...h.tabs.values()].find((t) => t.url === 'https://xingchiapi.com/dashboard');
+  staleTab.token = 'synthetic-token-206-stale'; // not in profiles -> /user/profile 401
+
+  h.profiles.delete('synthetic-token-206');
+  await h.send({ type: 'account:refresh', accountId: '206' });
+  await h.idle();
+  assert.equal((await h.state()).accounts[0].status, 'expired');
+
+  const loginTabsBefore = [...h.tabs.values()].filter((t) => t.url === 'https://xingchiapi.com/login').length;
+  const result = await h.send({ type: 'account:relogin', accountId: '206' });
+  await h.idle();
+  assert.equal(result.ok, true, 'Re-login does not fail because of a stale source tab');
+  const loginTabs = [...h.tabs.values()].filter((t) => t.url === 'https://xingchiapi.com/login');
+  assert.equal(loginTabs.length, loginTabsBefore + 1, 'Falls back to opening /login after skipping the stale tab');
+  assert.equal((await h.state()).accounts[0].status, 'expired', 'Still waiting for the user after opening /login');
+});
