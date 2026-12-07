@@ -19,6 +19,7 @@ importScripts('insights.js');
   const RESET_GRACE = 30000;
   const EVENT_COOLDOWN = 30000;
   const MAX_SPINS_PER_EVENT = 20;
+  const MAX_BLIND_BOXES_PER_EVENT = 10;
   const CAPTURE_TTL = 10 * 60 * 1000;
   const REQUEST_TIMEOUT = 15000;
   const ACCOUNT_SPACING = 2000;
@@ -211,6 +212,7 @@ importScripts('insights.js');
           accountId: account.accountId, identity: { ...account.identity }, label: account.label, enabled: account.enabled,
           spinEnabled: account.spinEnabled, resetTimezone: account.resetTimezone, spinPending: Boolean(account.spinPending),
           nextCheckinAt: account.nextCheckinAt, lastSpinResult: account.lastSpinResult, automationNotBefore: account.automationNotBefore,
+          blindBoxEnabled: account.blindBoxEnabled, blindBoxDay: account.blindBoxDay, lastBlindBoxResult: account.lastBlindBoxResult,
           status: account.status, busy: account.busy, dashboard,
           lastCheckedAt: account.lastCheckedAt, usageCheckedAt: account.usageCheckedAt, lastResult: account.lastResult, error: account.error,
         };
@@ -388,8 +390,8 @@ importScripts('insights.js');
   }
 
   function saveMetadata() {
-    const metadata = [...accounts.values()].map(({ accountId, identity, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil }) => (
-      { accountId, identity: { ...identity }, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil }
+    const metadata = [...accounts.values()].map(({ accountId, identity, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil, blindBoxEnabled, blindBoxDay }) => (
+      { accountId, identity: { ...identity }, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil, blindBoxEnabled, blindBoxDay }
     ));
     return store(() => chrome.storage.local.set({ [METADATA_KEY]: metadata }));
   }
@@ -456,11 +458,14 @@ importScripts('insights.js');
       accounts.set(accountId, {
         accountId, identity: identityOf(entry.identity, credential), label: text(entry.label, credential).slice(0, 80), enabled: entry.enabled === true,
         spinEnabled: entry.spinEnabled === true,
+        blindBoxEnabled: entry.blindBoxEnabled === true,
+        blindBoxDay: typeof entry.blindBoxDay === 'string' ? entry.blindBoxDay : null,
         resetTimezone: Object.hasOwn(RESET_ZONES, entry.resetTimezone) ? entry.resetTimezone : DEFAULT_RESET_ZONE,
         spinPending: restoreSpinPending(entry.spinPending),
         checkinPendingUntil: Number.isFinite(entry.checkinPendingUntil) && entry.checkinPendingUntil > 0 ? entry.checkinPendingUntil : 0,
         nextCheckinAt: typeof saved?.nextCheckinAt === 'string' && Number.isFinite(Date.parse(saved.nextCheckinAt)) ? saved.nextCheckinAt : null,
         lastSpinResult: restoreSpinPending(entry.spinPending) ? { kind: 'uncertain', count: 0 } : null,
+        lastBlindBoxResult: null,
         automationNotBefore: Number.isFinite(saved?.automationNotBefore) && saved.automationNotBefore < Date.now() + EVENT_COOLDOWN ? saved.automationNotBefore : 0,
         revision: ++revisionSequence, busy: false, controller: null,
         status: validToken(credential) ? 'ready' : 'needs-login',
@@ -492,7 +497,7 @@ importScripts('insights.js');
 
   async function request(path, token, method = 'GET', controller = new AbortController(), timezone = browserTimezone()) {
     if (!validToken(token)) fail('LOGIN_EXPIRED');
-    if (!(method === 'GET' && READ_PATHS.has(path) || method === 'POST' && ['/user/checkin', '/lottery/draw'].includes(path))) fail('INVALID_MESSAGE');
+    if (!(method === 'GET' && READ_PATHS.has(path) || method === 'POST' && ['/user/checkin', '/lottery/draw', '/lottery/blind-box/open'].includes(path))) fail('INVALID_MESSAGE');
     if (controller.signal.aborted) fail('CANCELLED');
     let timedOut = false;
     const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT);
@@ -743,11 +748,14 @@ importScripts('insights.js');
         accounts.set(identity.id, {
           accountId: identity.id, identity, label: text(identity.username, token).trim().slice(0, 80),
           enabled: true, spinEnabled: true,
+          blindBoxEnabled: false,
+          blindBoxDay: null,
           resetTimezone: DEFAULT_RESET_ZONE,
           spinPending: null,
           checkinPendingUntil: 0,
           nextCheckinAt: null,
           lastSpinResult: null,
+          lastBlindBoxResult: null,
           automationNotBefore: 0,
           revision: ++revisionSequence, status: 'ready', busy: false, controller: null, dashboard: null, usage: null,
         });
@@ -846,11 +854,14 @@ importScripts('insights.js');
       accounts.set(accountId, {
         accountId, identity, label: text(label ?? previous?.label ?? identity.username, stored.token).trim().slice(0, 80),
         enabled: previous?.enabled ?? true, spinEnabled: previous?.spinEnabled ?? true,
+        blindBoxEnabled: previous?.blindBoxEnabled ?? false,
+        blindBoxDay: previous?.blindBoxDay || null,
         resetTimezone: Object.hasOwn(RESET_ZONES, previous?.resetTimezone) ? previous.resetTimezone : DEFAULT_RESET_ZONE,
         spinPending: restoreSpinPending(previous?.spinPending),
         checkinPendingUntil: Number.isFinite(previous?.checkinPendingUntil) ? previous.checkinPendingUntil : 0,
         nextCheckinAt: previous?.nextCheckinAt || null,
         lastSpinResult: previous?.lastSpinResult || null,
+        lastBlindBoxResult: previous?.lastBlindBoxResult || null,
         automationNotBefore: 0,
         revision: ++revisionSequence,
         status: 'ready', busy: false, controller: null, dashboard: previous?.dashboard || null,
@@ -889,12 +900,15 @@ importScripts('insights.js');
   async function changeAutomation(accountId, options) {
     const account = accountFor(accountId);
     const hasSpin = Object.hasOwn(options, 'spinEnabled');
+    const hasBox = Object.hasOwn(options, 'blindBoxEnabled');
     const hasZone = Object.hasOwn(options, 'resetTimezone');
-    if (!hasSpin && !hasZone || hasSpin && typeof options.spinEnabled !== 'boolean'
-      || hasZone && !Object.hasOwn(RESET_ZONES, options.resetTimezone)) fail('INVALID_MESSAGE');
+    if ((!hasSpin && !hasBox && !hasZone) || (hasSpin && typeof options.spinEnabled !== 'boolean')
+      || (hasBox && typeof options.blindBoxEnabled !== 'boolean')
+      || (hasZone && !Object.hasOwn(RESET_ZONES, options.resetTimezone))) fail('INVALID_MESSAGE');
     account.revision = ++revisionSequence;
     account.controller?.abort();
     if (hasSpin) account.spinEnabled = options.spinEnabled;
+    if (hasBox) account.blindBoxEnabled = options.blindBoxEnabled;
     if (hasZone) {
       account.resetTimezone = options.resetTimezone;
       account.nextCheckinAt = null;
@@ -1039,6 +1053,46 @@ importScripts('insights.js');
     return account.lastSpinResult || { kind: 'no-tickets', count };
   }
 
+  async function blindBoxTask(account, token, controller, revision, generation, kind) {
+    if (!account.blindBoxEnabled) return { kind: 'disabled' };
+    const today = sourceDay(Date.now(), account.resetTimezone);
+    if (account.blindBoxDay === today) return { kind: 'already-opened', count: 0 };
+    account.dashboard = account.dashboard || {};
+    const status = await authedRequest(account.accountId, '/lottery/blind-box', 'GET', controller, account.resetTimezone);
+    assertCurrent(account, revision, generation, kind);
+    let available = Number.isFinite(status?.available) ? status.available : 0;
+    if (available <= 0) {
+      account.lastBlindBoxResult = { kind: 'no-boxes', count: 0 };
+      return account.lastBlindBoxResult;
+    }
+    const usedBefore = Number.isFinite(status?.used) ? status.used : 0;
+    let count = 0;
+    try {
+      while (count < MAX_BLIND_BOXES_PER_EVENT && available > 0) {
+        assertCurrent(account, revision, generation, kind);
+        const result = await authedRequest(account.accountId, '/lottery/blind-box/open', 'POST', controller);
+        assertCurrent(account, revision, generation, kind);
+        if (!Number.isFinite(result?.available)) {
+          account.blindBoxDay = today;
+          account.lastBlindBoxResult = { kind: 'uncertain', count };
+          return account.lastBlindBoxResult;
+        }
+        available = result.available;
+        count += 1;
+        account.dashboard.blindBox = { ...(account.dashboard.blindBox || {}), available, used: usedBefore + count };
+      }
+    } catch (error) {
+      if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+      account.blindBoxDay = today;
+      account.lastBlindBoxResult = { kind: 'error', count };
+      return account.lastBlindBoxResult;
+    }
+    account.blindBoxDay = today;
+    account.lastBlindBoxResult = { kind: 'opened', count };
+    await saveMetadata();
+    return account.lastBlindBoxResult;
+  }
+
   async function executeJob(accountId, kind, generation, expectedAccount, revision, source) {
     const automated = kind === 'automation' || kind === 'resumeSpin';
     const account = accounts.get(accountId);
@@ -1105,7 +1159,15 @@ importScripts('insights.js');
             outcome.spin = { kind: 'error' };
           }
         }
-        account.lastResult = account.spinEnabled ? { kind: 'automated', ...outcome } : outcome.checkin || { kind: 'automated' };
+        if (account.blindBoxEnabled && !controller.signal.aborted) {
+          try { outcome.blindBox = await blindBoxTask(account, token, controller, revision, generation, kind); }
+          catch (error) {
+            if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+            account.error = publicError(error);
+            outcome.blindBox = { kind: 'error' };
+          }
+        }
+        account.lastResult = (account.spinEnabled || account.blindBoxEnabled) ? { kind: 'automated', ...outcome } : (outcome.checkin || { kind: 'automated' });
       }
       assertCurrent(account, revision, generation, kind);
       account.status = 'ready';

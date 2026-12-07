@@ -269,7 +269,9 @@
     addMetric('Điểm danh', checkinText(account));
     const tickets = dashboard.lottery?.available_tickets;
     addMetric('Vé spin', finite(tickets) ? formatCount(tickets) : '—');
-    addMetric('Kiểm tra gần nhất', formatDateTime(account.lastCheckedAt));
+        const boxes = dashboard.blindBox?.available;
+        addMetric('Hộp blind-box', finite(boxes) ? formatCount(boxes) : '—');
+        addMetric('Kiểm tra gần nhất', formatDateTime(account.lastCheckedAt));
     addMetric('Chi phí được tải lúc', formatDateTime(account.usageCheckedAt));
     card.append(metrics);
 
@@ -280,8 +282,15 @@
     if (account.spinPending === true || account.lastResult?.kind === 'uncertain') {
       card.append(element('p', 'account-last-result', 'Lượt spin trước chưa rõ kết quả. Kiểm tra lịch sử ở nguồn trước khi tiếp tục.'));
     } else if (account.lastResult?.kind === 'submitted-unverified') {
-      card.append(element('p', 'account-last-result', 'Đã gửi yêu cầu điểm danh nhưng kết quả chưa được xác minh.'));
-    }
+          card.append(element('p', 'account-last-result', 'Đã gửi yêu cầu điểm danh nhưng kết quả chưa được xác minh.'));
+        }
+        if (account.lastBlindBoxResult && ['opened', 'uncertain', 'error'].includes(account.lastBlindBoxResult.kind)) {
+          const r = account.lastBlindBoxResult;
+          card.append(element('p', 'account-last-result',
+            r.kind === 'opened' ? `Đã mở ${r.count} hộp blind-box.` : r.kind === 'uncertain'
+              ? 'Kết quả mở hộp blind-box chưa rõ. Kiểm tra nguồn trước khi tiếp tục.'
+              : 'Mở hộp blind-box thất bại. Xem chi tiết ở phần kết quả.'));
+        }
 
     const actions = element('div', 'account-actions');
     const refresh = element('button', 'button', 'Làm mới');

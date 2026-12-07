@@ -1739,4 +1739,104 @@ test('account:switch keeps the current source route instead of forcing /dashboar
   assert.ok(onUsage, 'the source tab should stay on /usage');
   assert.equal(onUsage.store.get('auth_token'), 'synthetic-token-1207');
   assert.doesNotMatch(onUsage.url, /\/dashboard/);
-});
+  });
+
+  test('blind-box opening is opt-in and does nothing when the opt-in is off', async () => {
+    const h = await harness({ route: (r) => r.path === '/lottery/blind-box' && r.method === 'GET' ? response({ available: 5, used: 0 }) : undefined });
+    await h.add(1320, 'synthetic-token-1320', undefined, false); // blind-box stays off by default
+    await h.send({ type: 'automation:wake' }); await h.idle();
+    assert.equal(h.requests.filter((r) => r.path === '/lottery/blind-box/open').length, 0, 'No blind-box opens when the opt-in is off');
+    assert.equal((await h.state()).accounts[0].lastBlindBoxResult, null);
+  });
+
+  test('blind-box opening is opt-in, opens every available box once, and does not repeat the same source day', async () => {
+    let available = 5;
+    const h = await harness({
+      route: (record) => {
+        if (record.path === '/lottery/blind-box' && record.method === 'GET') return response({ available, used: 0 });
+        if (record.path === '/lottery/blind-box/open' && record.method === 'POST') {
+          available = Math.max(0, available - 1);
+          return response({ available });
+        }
+        return undefined;
+      },
+    });
+    await h.add(1320, 'synthetic-token-1320', undefined, true);
+      assert.equal((await h.send({ type: 'account:automation', accountId: '1320', spinEnabled: false, blindBoxEnabled: true })).ok, true);
+    assert.equal((await h.state()).accounts[0].blindBoxEnabled, true, 'Opt-in flag is set');
+    await h.send({ type: 'automation:wake' }); await h.idle();
+    const opens = h.requests.filter((r) => r.path === '/lottery/blind-box/open' && r.method === 'POST');
+    assert.equal(opens.length, 5, `Opens every available box; saw ${JSON.stringify(h.requests.map((r) => [r.method, r.path]))}`);
+    assert.ok(opens.every((r) => r.token === 'synthetic-token-1320'), 'All opens use the account token');
+    const state = await h.state();
+    assert.deepEqual(state.accounts[0].lastBlindBoxResult, { kind: 'opened', count: 5 });
+    assert.equal(state.accounts[0].dashboard.blindBox.available, 0);
+    assert.ok(state.accounts[0].blindBoxDay, 'Remembers the source day so it does not re-open');
+    assert.ok(!JSON.stringify(withoutTokens(h.chrome.storage.local.data)).includes('synthetic-token-1320'), 'Access token stays out of metadata');
+    await h.send({ type: 'automation:wake' }); await h.idle();
+    assert.equal(h.requests.filter((r) => r.path === '/lottery/blind-box/open').length, 5, 'Does not re-open on a later wake the same source day');
+  });
+
+  test('blind-box skips opening when nothing is available and stays retryable on a later wake', async () => {
+    const h = await harness({
+      route: (record) => (record.path === '/lottery/blind-box' && record.method === 'GET')
+        ? response({ available: 0, used: 0 }) : undefined,
+    });
+    await h.add(1321, 'synthetic-token-1321', undefined, true);
+    await h.send({ type: 'account:automation', accountId: '1321', spinEnabled: false, blindBoxEnabled: true });
+      assert.equal((await h.state()).accounts[0].blindBoxEnabled, true, 'Opt-in flag is set');
+      await h.send({ type: 'automation:wake' }); await h.idle();
+    assert.equal(h.requests.filter((r) => r.path === '/lottery/blind-box/open').length, 0);
+    const state = await h.state();
+    assert.equal(state.accounts[0].lastBlindBoxResult.kind, 'no-boxes');
+    assert.equal(state.accounts[0].blindBoxDay, null, 'Does not mark the day done when there was nothing to open');
+  });
+
+  test('a blind-box open that hits an expired token refreshes once and retries with the renewed token', async () => {
+    let firstOpen = true;
+    const h = await harness({
+      route: (record) => {
+        if (record.path === '/auth/refresh') return response({ refresh_token: 'synthetic-refresh-1322-new', access_token: 'synthetic-token-1322-new' });
+        if (record.path === '/lottery/blind-box' && record.method === 'GET') return response({ available: 1, used: 0 });
+        if (record.path === '/lottery/blind-box/open' && record.method === 'POST') {
+          if (firstOpen) { firstOpen = false; return response(null, 401); }
+          return response({ available: 0 });
+        }
+        return undefined;
+      },
+    });
+    await h.add(1322, 'synthetic-token-1322', undefined, true, 'synthetic-refresh-1322');
+    h.profiles.set('synthetic-token-1322-new', { id: 1322, username: 'Synthetic 1322', email: 'synthetic-1322@example.invalid', balance: 10, token: 'server-echo-secret' });
+    await h.send({ type: 'account:automation', accountId: '1322', spinEnabled: false, blindBoxEnabled: true });
+      assert.equal((await h.state()).accounts[0].blindBoxEnabled, true, 'Opt-in flag is set');
+      await h.send({ type: 'automation:wake' }); await h.idle();
+    const refreshCalls = h.requests.filter((r) => r.path === '/auth/refresh');
+    assert.equal(refreshCalls.length, 1, 'Refreshes once for the blind-box open');
+    assert.equal(refreshCalls[0].refreshToken, 'synthetic-refresh-1322');
+    const opens = h.requests.filter((r) => r.path === '/lottery/blind-box/open' && r.method === 'POST');
+    assert.equal(opens.length, 2, 'First 401 then retried with the renewed token');
+    assert.equal(opens[0].token, 'synthetic-token-1322');
+    assert.equal(opens[1].token, 'synthetic-token-1322-new');
+    assert.equal(h.chrome.storage.local.data[tokenKey('1322')], 'synthetic-token-1322-new', 'Persists the renewed access token');
+    assert.equal(h.chrome.storage.local.data['xingchi.refresh.1322'], 'synthetic-refresh-1322-new', 'Persists the rotated refresh token');
+    const state = await h.state();
+    assert.deepEqual(state.accounts[0].lastBlindBoxResult, { kind: 'opened', count: 1 });
+    assert.ok(!JSON.stringify([state, h.broadcasts]).includes('synthetic-refresh-1322-new'), 'Rotated refresh token stays out of snapshots/broadcasts');
+  });
+
+  test('an ambiguous blind-box open response is marked uncertain and stops for the rest of the day', async () => {
+    const h = await harness({
+      route: (record) => (record.path === '/lottery/blind-box' && record.method === 'GET')
+        ? response({ available: 2, used: 0 })
+        : record.path === '/lottery/blind-box/open' && record.method === 'POST'
+          ? response({}) // no `available` -> ambiguous
+          : undefined,
+    });
+    await h.add(1323, 'synthetic-token-1323', undefined, true);
+    await h.send({ type: 'account:automation', accountId: '1323', spinEnabled: false, blindBoxEnabled: true });
+      assert.equal((await h.state()).accounts[0].blindBoxEnabled, true, 'Opt-in flag is set');
+      await h.send({ type: 'automation:wake' }); await h.idle();
+    const state = await h.state();
+    assert.equal(state.accounts[0].lastBlindBoxResult.kind, 'uncertain');
+    assert.ok(state.accounts[0].blindBoxDay !== null, 'Does not retry the rest of the day after an ambiguous result');
+  });
