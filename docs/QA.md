@@ -2,6 +2,23 @@
 
 Bản ghi 0.1.0 dưới đây được lập ngày 27/11/2026 từ tệp lúc đó có tại `E:\GitHub\xingchibot`; thời điểm ghi nhận chưa có metadata Git. Với bản 0.2.0, source đang ở checkout Git có thay đổi chưa commit. SHA-256 của gói xác định chính xác artifact được xác minh trong từng bản ghi.
 
+## Bản 0.4.0 — 07/12/2026
+
+### Kiểm tra tự động
+- `npm test`: **PASS — 150 bài**, 0 lỗi, 0 bỏ qua. Phủ luồng đăng nhập lại: nút "Chuyển tài khoản" đổi thành "Đăng nhập lại" theo trạng thái session; reconnect qua tab nguồn (giữ token/refresh, không mở tab login); mở tab /login sạch và chờ người dùng tự đăng nhập rồi reconnect (tiện ích không tự điền/bấm đăng nhập); bỏ qua tab nguồn cũ (401) và fallback /login thay vì hủy; bỏ qua login của account khác khi đang re-login.
+- `npm run check`: **PASS** — version khớp package/manifest (0.4.0), quyền không tăng, cú pháp hợp lệ.
+- `npm run package`: **PASS** — tạo `dist/XingchiBot-0.4.0.zip`, kiểm tra version khớp, danh sách file và byte từng mục.
+- `git diff --check`: sạch; không credential hardcode/lỗi kết thúc dòng. Xác minh README trong ZIP đã tham chiếu 0.4.0 (không còn 0.3.2).
+- Gói: `dist/XingchiBot-0.4.0.zip`, 61.051 bytes; SHA-256 `3990d9c3dcff11e93fb18e09d3a940a27139d5e66d4141f43157485df1001096`.
+
+### Trạng thái live
+- Đăng nhập lại trên tài khoản thật: **CHƯA chạy trong lượt này**. Người dùng đã xác nhận trên Chrome: bấm "Đăng nhập lại" mở trang /login và KHÔNG tự điền email/pass hay bấm đăng nhập (đúng thiết kế). Chưa xác nhận live việc reconnect sau khi đăng nhập thủ công (bài test A phủ bằng mô phỏng).
+- Test dùng ID/token tổng hợp và site/API được mô phỏng — không xác nhận transport/API Xingchi thật.
+- Browser smoke (Playwright/Chromium): **NOT RUN** (Playwright chưa cài). UI popup/worker được phủ bằng test mô phỏng DOM thật + test worker.
+
+### Nghiệm thu live còn lại
+- Cài 0.4.0, thêm/mở một tài khoản, để hết phiên, bấm "Đăng nhập lại": xác nhận mở /login sạch (không tự đăng nhập), rồi đăng nhập thủ công — account phải tự chuyển "Đã kết nối" và giữ session sau khi đóng/mở Chrome.
+
 ## Bản 0.3.0 — 05/12/2026
 
 ### Bằng chứng tự động và trình duyệt
