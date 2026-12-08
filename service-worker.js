@@ -276,7 +276,7 @@ importScripts('insights.js');
       const text = spins !== null && spins > 0
         ? (spins > 99 ? '99+' : String(spins))
         : (alerts.length ? (alerts.length > 99 ? '99+' : String(alerts.length)) : '');
-      await chrome.action?.setBadgeBackgroundColor({ color: spins ? '#1d4ed8' : '#b45309' });
+      await chrome.action?.setBadgeBackgroundColor({ color: spins ? '#0d9488' : '#b45309' });
       await chrome.action?.setBadgeText({ text });
     } catch { /* A badge failure must not interrupt a safely locked job. */ }
   }
