@@ -2,6 +2,39 @@
 
 Bản ghi 0.1.0 dưới đây được lập ngày 27/11/2026 từ tệp lúc đó có tại `E:\GitHub\xingchibot`; thời điểm ghi nhận chưa có metadata Git. Với bản 0.2.0, source đang ở checkout Git có thay đổi chưa commit. SHA-256 của gói xác định chính xác artifact được xác minh trong từng bản ghi.
 
+## Bản 0.5.0 — 08/12/2026
+
+### Kiểm tra tự động
+- `npm test`: **PASS — 156 bài**, 0 lỗi, 0 bỏ qua. 6 bài mới (`tests/login-helper.test.mjs`) phủ login-helper: không bấm khi captcha chưa xong (submit còn disabled); bấm đúng 1 lần sau captcha + form điền; bấm qua sự kiện input; không bấm khi thiếu mật khẩu; chống gửi trùng; không chạy trên trang không phải /login. Phủ luồng đăng nhập lại: nút "Chuyển tài khoản" thành "Đăng nhập lại" theo session; reconnect qua tab nguồn (giữ token/refresh); bỏ qua tab nguồn cũ (401) và fallback /login; bỏ qua login account khác khi đang re-login.
+- `npm run check`: **PASS** — version 0.5.0 khớp package/manifest, quyền không tăng, manifest có đúng 3 content script (site-bridge/register-helper/login-helper) và cú pháp hợp lệ.
+- `npm run package`: **PASS** — tạo `dist/XingchiBot-0.5.0.zip`, kiểm tra version khớp, danh sách file và byte từng mục.
+- Kiểm tra ZIP độc lập (Python `zipfile`): **PASS** — đúng 15 entry, CRC hợp lệ, từng entry khớp byte source, không có test/research/.env/node_modules; có `login-helper.js`, `register-helper.js`, `README.md`, `dashboard.css`, `popup.css`.
+- `git diff --check`: sạch (exit 0).
+- Gói: `dist/XingchiBot-0.5.0.zip`, 62.580 bytes; SHA-256 `636137c01bebc17c5d1d499cb37f43322c433be68b6dfc4502754b5189972198`.
+
+### Sửa: tự bấm Đăng nhập sau CAPTCHA (`login-helper.js`)
+- **Triệu chứng:** "vừa thử đăng nhập lại acc ... không tự sign in khi tôi hoàn thành captcha".
+- **Nguyên nhân (đọc source `LoginView`):** nút submit bị chặn cho tới khi có token CAPTCHA (`disabled: A.value || O.value && !R.value`). Callback `onVerify` chỉ lưu token, không tự submit → sau captcha mà người dùng không bấm "Đăng nhập" thì không có request login để extension reconnect.
+- **Sửa:** `login-helper.js` (content script trên `/login*`) chờ email + mật khẩu đã điền VÀ nút submit đã bật (captcha + thỏa thuận + cài tải xong) rồi tự bấm Submit. **Event-driven**: `input`/`change` + `MutationObserver` (attribute `disabled`/childList) + debounce 600ms — không `setInterval`. Không điền mật khẩu, không giải captcha; chỉ bấm Submit khi form đã điền + captcha xong. Đăng ký trong manifest trên `/login*`.
+- **Nhận diện đúng tài khoản:** helper chỉ bấm Submit trên form đang ở (không tự điền/bấm account). Token do site-bridge đọc, `autoDetectToken` định tuyến: khớp `reloginTarget` → reconnect account đó; account mới → pending/auto-confirm; account khác khi re-login → bị bỏ qua (có test). Nhận diện dựa trên `/user/profile`, không dựa vào helper.
+- **Kiểm tra:** 6 bài mới ở trên; `npm test` 156 pass, `npm run check` pass.
+- **Chưa chạy live:** agent không có Chrome/account và không giải captcha thật. Cần người dùng xác nhận: đăng nhập lại 1 acc, sau khi giải captcha helper tự bấm Submit và extension phải reconnect đúng account (không nhầm account mới/khác).
+
+### Restyle UI theo trang nguồn (popup + dashboard)
+- **Mã nguồn (computed style):** body `#f9fafb`, ink `#111827`, muted `#6b7280`, line `#e5e7eb`, primary teal `#0d9488`; input/button trắng, radius 12px; card radius 16px; body 14px; system-ui.
+- **Áp dụng:** `popup.css`/`dashboard.css` tokens light+dark (dark: bg `#111827`, surface `#1f2937`, primary `#14b8a6`, text trên primary là `#111827` để giữ contrast); radius 12/16; 14px; `theme-color` dashboard; badge service-worker `#0d9488`; override dark cho `.button.primary`/`.brand-mark` (text tối trên nền teal).
+- **Kiểm tra:** `verify_ui.py` (Playwright) computed style light+dark **PASS**; `check_overflow.py` không tràn trang ở 480/400 (popup) và 1440/900/640/390 (dashboard) **PASS**.
+- **Chưa eyeball live:** agent không xem được ảnh chụp local; nên mở Chrome/Cent Browser xem mắt. Không đổi JS/ID/hành vi.
+
+### Trạng thái live
+- Đăng nhập lại / chuyển tài khoản / điểm danh / sống sót qua restart: **người dùng báo thành công** (theo ghi chú trước).
+- Luồng captcha→Submit→reconnect (login-helper): **CHƯA chạy live** (xem trên).
+- Restyle UI: verified bằng computed style; **chưa eyeball live** (mở Chrome xem).
+- Browser smoke: **không gate release** — `tools/browser-smoke.py` dừng ở check giả định cũ (line 99, default OFF/ON) và không phủ login-helper; gate release là `npm test` 156 + `npm run check` + `npm run package` + verify ZIP độc lập (đều PASS).
+
+### Còn lại
+- Spin (rút/blind-box) — chưa test. Đây là mống mắt live duy nhất chưa cover.
+
 ## Bản 0.4.0 — 07/12/2026
 
 ### Kiểm tra tự động
