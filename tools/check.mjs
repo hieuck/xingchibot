@@ -16,7 +16,8 @@ assert.equal(manifest.background.service_worker, 'service-worker.js');
 assert.deepEqual(manifest.content_scripts, [
   { matches: ['https://xingchiapi.com/*'], js: ['site-bridge.js'], run_at: 'document_idle' },
   { matches: ['https://xingchiapi.com/register*'], js: ['register-helper.js'], run_at: 'document_idle' },
-]);
+    { matches: ['https://xingchiapi.com/login*'], js: ['login-helper.js'], run_at: 'document_idle' },
+  ]);
 assert.equal(manifest.action.default_popup, 'popup.html');
 assert.deepEqual(manifest.optional_permissions, ['notifications']);
 assert.equal(manifest.icons['128'], 'icon-128.png');

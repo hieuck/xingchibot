@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "XingchiBot",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Quản lý nhiều tài khoản, tự điểm danh và spin vé sự kiện XingchiAPI.",
   "minimum_chrome_version": "102",
   "permissions": ["storage", "alarms", "webRequest", "scripting"],
@@ -19,6 +19,11 @@
     {
       "matches": ["https://xingchiapi.com/register*"],
       "js": ["register-helper.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://xingchiapi.com/login*"],
+      "js": ["login-helper.js"],
       "run_at": "document_idle"
     }
   ],

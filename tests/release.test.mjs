@@ -4,6 +4,7 @@ import test from 'node:test';
 
 const root = new URL('../', import.meta.url);
 const manifest = JSON.parse(await readFile(new URL('manifest.json', root), 'utf8'));
+const pkg = JSON.parse(await readFile(new URL('package.json', root), 'utf8'));
 const files = await import('../tools/runtime-files.mjs').then((module) => module.RUNTIME_FILES).catch((error) => {
   if (error.code !== 'ERR_MODULE_NOT_FOUND') throw error;
   return [];
@@ -11,7 +12,8 @@ const files = await import('../tools/runtime-files.mjs').then((module) => module
 
 test('release includes every dashboard, worker dependency and notification icon', async () => {
   for (const file of ['manifest.json', 'popup.html', 'popup.css', 'popup.js', 'service-worker.js', 'site-bridge.js',
-    'insights.js', 'dashboard.html', 'dashboard.css', 'dashboard.js', 'dashboard-model.js', 'icon-128.png', 'README.md']) {
+    'insights.js', 'dashboard.html', 'dashboard.css', 'dashboard.js', 'dashboard-model.js', 'icon-128.png', 'README.md',
+    'login-helper.js', 'register-helper.js']) {
     assert.ok(files.includes(file), `The release must ship ${file}`);
     assert.ok((await readFile(new URL(file, root))).length > 0);
   }
@@ -20,7 +22,7 @@ test('release includes every dashboard, worker dependency and notification icon'
 });
 
 test('notification permission is optional and the release remains a restricted MV3 extension', () => {
-  assert.equal(manifest.version, '0.4.0');
+  assert.equal(manifest.version, pkg.version);
   assert.deepEqual(manifest.optional_permissions, ['notifications']);
   assert.deepEqual(manifest.permissions, ['storage', 'alarms', 'webRequest', 'scripting']);
   assert.deepEqual(manifest.host_permissions, ['https://xingchiapi.com/*']);
