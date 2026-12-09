@@ -2,6 +2,24 @@
 
 Bản ghi 0.1.0 dưới đây được lập ngày 27/11/2026 từ tệp lúc đó có tại `E:\GitHub\xingchibot`; thời điểm ghi nhận chưa có metadata Git. Với bản 0.2.0, source đang ở checkout Git có thay đổi chưa commit. SHA-256 của gói xác định chính xác artifact được xác minh trong từng bản ghi.
 
+## Bản 0.5.1 — 09/12/2026
+
+### Sửa 3 lỗi P0 đã tái hiện + tài liệu khớp runtime
+- **Không dùng refresh token nhầm người khi chuyển tài khoản (P0-1):** `switchSourceAccount` giờ cài cả `auth_token` VÀ `refresh_token` của tài khoản đích (và xoá refresh cũ nếu tài khoản đích chưa có) để site không bao giờ ghép access mới với refresh người khác; `refreshSession` gọi `/user/profile` sau `/auth/refresh` và nếu access mới không thuộc account thì xoá refresh + báo `IDENTITY_MISMATCH` (không dùng tiếp). Thêm test: chuyển tài khoản cài cặp access+refresh đúng, thay refresh cũ.
+- **Không tự thêm/bật tài khoản mà không xác nhận (P0-2):** bỏ hẳn nhánh auto-add trong `autoDetectToken` (không còn `autoConfirm`); `addAccount`/`registerAccount` không tự confirm; `confirmAccount` mặc định tài khoản mới **disabled** (khớp UI "chưa bật tự động"), người dùng bật qua popup. Test: đăng ký → chỉ pending, chưa add; confirm → add nhưng disabled. `add` helper trong test set enabled/spinEnabled rõ ràng.
+- **login-helper chỉ tự bấm trên tab do extension mở (P0-4):** worker báo tab nào là tab `/login` do extension mở (`login:autosubmit-check`, `extensionLoginTabs`); helper chỉ tự bấm khi được xác nhận, không bấm trên `/login` người dùng mở thường. Test: helper false/no-response → không bấm; worker chỉ true cho tab extension mở; reload/`/dashboard` thì dọn nhánh tab.
+- **Tài liệu khớp runtime:** README sửa 5 điểm — mật khẩu đăng ký chỉ đọc RAM rồi xóa (không lưu); chuyển tài khoản chủ đích cài session access+refresh vào trang; giữ refresh + tự gia hạn 401; blind-box là opt-in mặc định tắt; auto-submit chỉ trên tab extension mở.
+
+### Kiểm tra tự động
+- `npm test`: **PASS — 160 bài** (156 cũ + 4 mới; cập nhật expectation cho hành vi mới: tài khoản mới bắt đầu disabled, không auto-add, helper gated). 0 lỗi.
+- `npm run check`: **PASS** — version 0.5.1 khớp package/manifest, 3 content script, cú pháp hợp lệ.
+- `npm run package`: tạo `dist/XingchiBot-0.5.1.zip`, kiểm tra version/danh sách/byte từng mục.
+- Kiểm tra ZIP độc lập (Python `zipfile`): 15 entry, CRC hợp lệ, từng entry khớp byte source, không test/research/.env/node_modules; marker fix có trong zip.
+- Gói: `dist/XingchiBot-0.5.1.zip`, 63.379 bytes; SHA-256 `ccb79be7de05623220883c2e0263a040555c309ccc931915d24b9b06ea05a8b5`.
+
+### Chưa chạy live / cần người dùng xác nhận
+- Agent không có Chrome/account thật. Cần xác nhận live: (a) chuyển tài khoản không còn để site giữ refresh người cũ; (b) đăng nhập lại vẫn tự bấm sau captcha trên tab do extension mở; (c) `/login` mở bình thường không bị tự bấm; (d) tài khoản mới thêm/xuất hiện ở trạng thái tắt, bật được trong popup.
+
 ## Bản 0.5.0 — 08/12/2026
 
 ### Kiểm tra tự động
@@ -168,3 +186,24 @@ mô phỏng để kết luận toàn bộ luồng thực tế đã đạt.
 - **Chưa chạy live:** vẫn **NOT RUN** — cần cài bản mới, thêm một tài khoản, đóng Chrome hoàn toàn rồi mở lại: tài khoản phải hiện "Đã kết nối" và không phải thêm lại. Nếu trình duyệt vừa mở mà trang web đã thu hồi phiên, extension sẽ báo "Hết phiên" và cần đăng nhập một lần; đó là hành vi của trang, không phải mất cấu hình.
 - **Không dùng kết quả mô phỏng** để khẳng định checkin/spin thật thành công.
 - **Gói release:** `dist/XingchiBot-0.2.0.zip`, 28.425 bytes; SHA-256 `413bff90ee2c10a1bf16d50bade2a18780ae4c51fff3269d80e2313a7e3c79e2`. Kiểm tra độc lập: đúng 7 entry, từng file runtime khớp byte với source (`service-worker.js`, `popup.js`, `popup.html`, `popup.css`, `manifest.json`, `site-bridge.js`).
+
+
+## Bản 0.5.2 — 09/12/2026 (dashboard quản lý inline + mở popup đúng cách)
+
+### Tình huống người dùng báo
+- Mở dashboard, nhấn vào danh sách tài khoản/quản lý thì điều hướng sang `popup.html` như một tab đầy đủ (mất dashboard), thay vì quản lý trong dashboard hoặc mở popup thật.
+
+### Đã sửa
+- `dashboard.js` thêm `openManager()`: mở popup thật qua `chrome.action.openPopup()` (giữ tab dashboard); chỉ fallback sang `window.open('popup.html','_blank')` trên Chrome cũ không có openPopup. Bỏ mọi `href="popup.html"` trong dashboard (header, trạng thái rỗng, footer, cảnh báo) → đổi thành nút gọi `openManager()`.
+- `dashboard.js` `renderAccount`: thêm toggle inline **Tự điểm danh** (`account:toggle`) và **Tự spin** (`account:automation`) trên mỗi thẻ tài khoản — quản lý phổ biến không cần popup; nút khoá khi đang thao tác/không kết nối, trạng thái đồng bộ từ snapshot worker (hủy cục bộ nếu thất bại).
+- `dashboard.js` `renderAlerts`: nút "Quản lý" của cảnh báo mở popup thật thay vì `<a href="popup.html">`.
+- `dashboard.html`: 3 nút quản lý (header/trạng thái rỗng/footer) chuyển từ `<a href="popup.html">` sang `<button id="manage-*">`; version eyebrow `0.3` → `0.5.2`.
+- `dashboard.css`: style cho `.account-toggles/.toggle-item/.footer-link`.
+
+### Kiểm tra tự động
+- `npm test`: **162/162 pass** (trước 160). Thêm 2 bài dashboard: (1) mở quản lý gọi `chrome.action.openPopup`, không nhảy tab/`popup.html`, không toggle tài khoản; (2) toggle tự điểm danh/tự spin gửi `account:toggle`/`account:automation` đúng accountId.
+- `npm run check`: PASS. `npm run package`: PASS.
+- Xác minh archive độc lập: `dist/XingchiBot-0.5.2.zip`, 63.947 bytes, SHA-256 `29214634094104da1beef776d8cd999134ad5faae72fe8e1c4c3584f2952fa03`, 15 entry, CRC OK, 0 lệch byte, version 0.5.2, không file dev.
+
+### Trạng thái live / cần người dùng xác nhận
+- Cài 0.5.2, mở dashboard: bấm toggle trên thẻ tài khoản → trạng thái đổi, dashboard còn nguyên (không nhảy popup); bấm "Quản lý tài khoản" → mở cửa sổ popup thật (không chuyển tab). Chưa chạy live trong lượt này (môi trường agent không có Chrome/account).

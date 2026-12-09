@@ -1,5 +1,7 @@
 /* Đăng nhập nhanh: khi người dùng đã điền email/mật khẩu VÀ đã giải CAPTCHA
    (nút submit tự bật — site chặn submit cho tới khi token có), tiện ích tự bấm "Đăng nhập".
+   CHỈ tự bấm trên tab do tiện ích tự mở để đăng nhập (add / đăng nhập lại). Trang /login
+   do người dùng mở bình thường không bị tự bấm — xem login:autosubmit-check ở service-worker.js.
    Event-driven: nghe input/change + MutationObserver, không dùng setInterval để poll.
    Script không giải captcha và không điền mật khẩu — chỉ bấm Submit khi form đã sẵn sàng. */
 (() => {
@@ -12,6 +14,8 @@
 
   let submitted = false;
   let timer = 0;
+  // Chỉ tự bấm trên tab do tiện ích mở để đăng nhập; trang đăng nhập bình thường để người dùng tự bấm.
+  let extensionLogin = false;
 
   const field = (id) => document.getElementById(id);
 
@@ -38,7 +42,7 @@
   }
 
   function maybeSubmit() {
-    if (submitted) return;
+    if (!extensionLogin || submitted) return;
     const button = readySubmit();
     if (!button) return;
     submitted = true;
@@ -46,19 +50,30 @@
   }
 
   function schedule() {
-    if (submitted) return;
+    if (!extensionLogin || submitted) return;
     if (timer) clearTimeout(timer);
     timer = setTimeout(() => { timer = 0; maybeSubmit(); }, DEBOUNCE_MS);
   }
 
-  // Event-driven: người dùng nhập (input/change) + CAPTCHA xong (nút submit đổi disabled)
-  // + form/nút render lại. Không polling.
-  document.addEventListener('input', schedule, true);
-  document.addEventListener('change', schedule, true);
-  const observer = new MutationObserver(schedule);
-  observer.observe(document.documentElement, {
-    subtree: true, childList: true,
-    attributes: true, attributeFilter: ['disabled'],
-  });
-  schedule(); // xử lý ngay nếu form đã sẵn sàng khi script chạy
+  // Bật tự bấm — chỉ sau khi worker xác nhận tab này là tab đăng nhập do tiện ích mở.
+  function enableAutosubmit() {
+    if (extensionLogin) return;
+    extensionLogin = true;
+    document.addEventListener('input', schedule, true);
+    document.addEventListener('change', schedule, true);
+    const observer = new MutationObserver(schedule);
+    observer.observe(document.documentElement, {
+      subtree: true, childList: true,
+      attributes: true, attributeFilter: ['disabled'],
+    });
+    schedule(); // xử lý ngay nếu form đã sẵn sàng khi script chạy
+  }
+
+  // Worker báo tab này có do tiện ích mở để đăng nhập hay không. Không phải → không tự bấm.
+  try {
+    const reply = chrome.runtime.sendMessage({ type: 'login:autosubmit-check' });
+    if (reply && typeof reply.then === 'function') {
+      reply.then((res) => { if (res && res.extensionLogin === true) enableAutosubmit(); }).catch(() => {});
+    }
+  } catch { /* Không có worker / không phải tab của tiện ích: không tự bấm. */ }
 })();

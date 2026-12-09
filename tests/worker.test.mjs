@@ -249,10 +249,8 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     assert.equal(capture.ok, true);
     assert.equal(capture.state.pending.accountId, String(id));
     assert.equal((await send({ type: 'account:confirm', accountId: String(id), label })).ok, true);
-    if (!enabled) {
-      await send({ type: 'account:toggle', accountId: String(id), enabled: false });
-      await send({ type: 'account:automation', accountId: String(id), spinEnabled: false, resetTimezone: 'Asia/Shanghai' });
-    }
+    await send({ type: 'account:toggle', accountId: String(id), enabled });
+    await send({ type: 'account:automation', accountId: String(id), spinEnabled: enabled, resetTimezone: 'Asia/Shanghai' });
     return { id: String(id), token, tab };
   }
   async function enable(id) { assert.equal((await send({ type: 'account:toggle', accountId: String(id), enabled: true })).ok, true); }
@@ -1146,8 +1144,9 @@ test('manual token import verifies the server identity and still requires explic
   assert.equal((await h.send({ type: 'account:confirm', accountId: '1402', label: 'Wrong ID' })).ok, false);
   const result = await h.send({ type: 'account:confirm', accountId: '1401', label: 'Manual account' });
   assert.equal(result.ok, true);
-  assert.equal(result.state.accounts[0].enabled, true);
-  assert.equal(result.state.accounts[0].spinEnabled, true);
+  // New accounts (including manual import) start disabled until the user opts in via the popup toggle.
+  assert.equal(result.state.accounts[0].enabled, false);
+  assert.equal(result.state.accounts[0].spinEnabled, false);
   assert.equal(result.state.accounts[0].resetTimezone, 'Asia/Shanghai');
   assert.equal(h.requests.filter((r) => r.path === '/user/profile').length, 2);
   assert.ok(!JSON.stringify([candidate, result, h.broadcasts, withoutTokens(h.chrome.storage.local.data), h.logs]).includes(token));
@@ -1689,20 +1688,27 @@ test('register progress from the helper updates the popup snapshot without a res
   assert.equal(state.register.hasSession, true);
 });
 
-test('after registration the new session is auto-detected and the account is added without confirmation', async () => {
+test('after registration the new session requires confirmation before being added', async () => {
   const h = await harness();
   const newToken = 'brand-new-register-session';
   h.profiles.set(newToken, { id: 3100, username: 'Newbie', email: 'newbie@example.invalid', balance: 5 });
   await h.send({ type: 'account:register', email: 'newbie@example.invalid', password: 'longenough1' });
-  // The site logs the user in and the bridge detects the new token.
+  // The site logs the user in and the bridge detects the new token — but it must NOT
+  // auto-add: the account waits for an explicit confirmation.
   const tab = [...h.tabs.values()].at(-1);
   tab.token = newToken;
   await h.dispatch({ type: 'site:token-detected', token: newToken });
-  const state = await h.state();
+  let state = await h.state();
+  assert.equal(state.accounts.length, 0, 'new account is not auto-added');
+  assert.ok(state.pending, 'a confirmation is pending');
+  assert.equal(state.pending.accountId, '3100');
+  assert.equal((await h.send({ type: 'account:confirm', accountId: '3100', label: 'Newbie' })).ok, true);
+  state = await h.state();
   assert.equal(state.accounts.length, 1);
   assert.equal(state.accounts[0].accountId, '3100');
   assert.equal(state.accounts[0].label, 'Newbie');
-  assert.equal(state.pending, null, 'pending is cleared after auto-confirm');
+  assert.equal(state.accounts[0].enabled, false, 'new account starts disabled');
+  assert.equal(state.pending, null, 'pending is cleared after confirm');
   assert.equal(h.chrome.storage.local.data[tokenKey('3100')], newToken);
 });
 
@@ -1989,4 +1995,29 @@ test('re-login skips a stale source tab and falls back to opening /login instead
   const loginTabs = [...h.tabs.values()].filter((t) => t.url === 'https://xingchiapi.com/login');
   assert.equal(loginTabs.length, loginTabsBefore + 1, 'Falls back to opening /login after skipping the stale tab');
   assert.equal((await h.state()).accounts[0].status, 'expired', 'Still waiting for the user after opening /login');
+});
+
+test('the login helper is only told tabs the extension opened for login', async () => {
+  const h = await harness();
+  await h.send({ type: 'account:add' }); // opens /login and marks it as an extension login tab
+  const loginTab = [...h.tabs.values()].find((t) => (t.url || '').endsWith('/login'));
+  assert.ok(loginTab, 'an add flow must open /login');
+  const fromLogin = { id: h.chrome.runtime.id, tab: { id: loginTab.id }, url: 'chrome-extension://x/popup.html' };
+  assert.equal((await h.send({ type: 'login:autosubmit-check' }, fromLogin)).extensionLogin, true, 'extension-opened /login tab');
+  const fromOther = { id: h.chrome.runtime.id, tab: { id: 999999 }, url: 'chrome-extension://x/popup.html' };
+  assert.equal((await h.send({ type: 'login:autosubmit-check' }, fromOther)).extensionLogin, false, 'a normal tab is not an extension login');
+});
+
+test('account:switch installs the clicked account access and refresh together', async () => {
+  const h = await harness();
+  await h.add(1206, 'synthetic-token-1206', undefined, true, 'synthetic-refresh-1206');
+  await h.add(1207, 'synthetic-token-1207', undefined, true, 'synthetic-refresh-1207');
+  const active = [...h.tabs.values()].find((t) => t.active) || [...h.tabs.keys()].at(-1);
+  await h.chrome.scripting.executeScript({ target: { tabId: active.id }, func: (v) => { try { localStorage.setItem('refresh_token', v); } catch {} }, args: ['stale-refresh-other-account'] });
+  const result = await h.send({ type: 'account:switch', accountId: '1207' });
+  assert.equal(result.ok, true);
+  const switched = [...h.tabs.values()].find((t) => (t.url || '').includes('xingchiapi.com') && t.store.get('auth_token') === 'synthetic-token-1207');
+  assert.ok(switched, 'source tab carries the clicked account token');
+  assert.equal(switched.store.get('refresh_token'), 'synthetic-refresh-1207', 'the clicked account refresh is installed so the site session is consistent');
+  assert.notEqual(switched.store.get('refresh_token'), 'stale-refresh-other-account', 'the stale refresh is replaced');
 });

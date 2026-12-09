@@ -76,6 +76,9 @@ importScripts('insights.js');
   const insights = { history: [], settings: insightsAPI.settingsOf(null), notified: {}, lastNoticeAt: 0 };
   const accounts = new Map();
   const jobs = new Map();
+  // Tabs the extension opened for /login (add / re-login). The login helper only
+  // auto-submits on these, never on a normal visit to the login page.
+  const extensionLoginTabs = new Set();
   let pending = null;
   let registerProgress = null;
   let captureBusy = false;
@@ -555,9 +558,27 @@ importScripts('insights.js');
       const access = data?.access_token ?? data?.accessToken;
       const nextRefresh = data?.refresh_token ?? data?.refreshToken ?? refreshToken;
       if (!validToken(access)) return false;
+      // Verify the renewed access still belongs to this account before using it: a
+      // mismatched or stale pair must never be persisted or used to act as another account.
+      const profile = await fetch(API_ROOT + '/user/profile', {
+        method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store',
+        headers: { Authorization: `Bearer ${access}`, Accept: 'application/json' },
+      });
+      if (profile.ok) {
+        const body = await profile.json().catch(() => null);
+        const data = body?.data ?? body;
+        const id = data?.id;
+        if (id && String(id) !== String(accountId)) {
+          await clearRefreshToken(accountId);
+          throw new WorkerError('IDENTITY_MISMATCH');
+        }
+      }
       await saveSession(accountId, access, nextRefresh);
       return true;
-    } catch { return false; }
+    } catch (error) {
+      if (error?.code === 'IDENTITY_MISMATCH') throw error;
+      return false;
+    }
   }
 
   // Run a management call with the account's current access token, refreshing once on
@@ -589,17 +610,18 @@ importScripts('insights.js');
     } catch { return false; }
   }
 
-  // Switch the open source page to an account by installing that account's session
-  // (localStorage.auth_token) and reloading it. If the user is on a real page (e.g. /usage)
-  // that same route is kept and reloaded as the new account; only /login and /register
-  // bounce to /dashboard. The extension keeps per-account tokens for API calls, so this
-  // only changes the browser's site session, not automation.
+  // Switch the open source page to an account by installing that account's full session
+  // (localStorage.auth_token and the matching refresh_token) and reloading it, so the site
+  // never pairs the new access token with another account's refresh token. If the user is
+  // on a real page (e.g. /usage) that same route is kept and reloaded as the new account;
+  // only /login and /register bounce to /dashboard.
   async function switchSourceAccount(accountId) {
     const account = accounts.get(accountId);
     if (!account) fail('UNKNOWN_ACCOUNT');
     if (account.status !== 'ready') fail('LOGIN_EXPIRED');
     const token = await readToken(accountId);
     if (!validToken(token)) fail('NO_TOKEN');
+    const refreshToken = await readRefreshToken(accountId);
     const tabs = await chrome.tabs.query({ url: `${SITE_ORIGIN}/*` });
     const target = tabs.find((tab) => tab.active)
       || tabs.find((tab) => !isAuthPageUrl(tab.url))
@@ -618,8 +640,14 @@ importScripts('insights.js');
     await waitForTabComplete(tabId);
     await chrome.scripting.executeScript({
       target: { tabId },
-      func: (value) => { try { localStorage.setItem('auth_token', value); } catch {} },
-      args: [token],
+      func: (value, refresh) => {
+        try {
+          localStorage.setItem('auth_token', value);
+          if (refresh) localStorage.setItem('refresh_token', refresh);
+          else localStorage.removeItem('refresh_token');
+        } catch {}
+      },
+      args: [token, refreshToken],
     });
     const url = (await chrome.tabs.get(tabId)).url || '';
     if (isAuthPageUrl(url)) await chrome.tabs.update(tabId, { url: SITE_ORIGIN + '/dashboard' });
@@ -657,7 +685,8 @@ importScripts('insights.js');
   async function addAccount() {
     if (captureBusy || confirmationBusy) fail('BUSY');
     const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
-    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null, autoConfirm: true };
+    extensionLoginTabs.add(tab.id);
+    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null };
     await store(() => chrome.storage.session.set({ [PENDING_KEY]: pending }));
     // Chờ trang đăng nhập load xong, xoá token phiên cũ, rồi reload để SPA
     // tải lại trạng thái không phiên và hiện form đăng nhập cho tài khoản mới.
@@ -675,7 +704,7 @@ importScripts('insights.js');
     if (typeof password !== 'string' || password.length < 6) fail('INVALID_REGISTER');
     if (invite !== undefined && invite !== null && (typeof invite !== 'string' || invite.length > 120)) fail('INVALID_MESSAGE');
     const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/register', active: true });
-    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null, autoConfirm: true, mode: 'register' };
+    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null, mode: 'register' };
     await store(() => chrome.storage.session.set({ [PENDING_KEY]: pending }));
     await waitForTabComplete(tab.id);
     // Xoá session cũ rồi ĐIỀU HƯỚNG CỨNG về /register. Không dùng tabs.reload(): nếu site đã
@@ -746,28 +775,6 @@ importScripts('insights.js');
         await recordActivity({ accountId: identity.id, action: 'connection', outcome: 'reconnected', source: 'auto-detect' });
         await ensureAlarm(); await publish();
         if (reloginTarget != null) reloginTarget = null;
-      } else if (pending?.autoConfirm) {
-        // Auto-confirm in "add flow": directly add account without user confirmation
-        accounts.set(identity.id, {
-          accountId: identity.id, identity, label: text(identity.username, token).trim().slice(0, 80),
-          enabled: true, spinEnabled: true,
-          blindBoxEnabled: false,
-          blindBoxDay: null,
-          resetTimezone: DEFAULT_RESET_ZONE,
-          spinPending: null,
-          checkinPendingUntil: 0,
-          nextCheckinAt: null,
-          lastSpinResult: null,
-          lastBlindBoxResult: null,
-          automationNotBefore: 0,
-          revision: ++revisionSequence, status: 'ready', busy: false, controller: null, dashboard: null, usage: null,
-        });
-        await saveSession(identity.id, token, refreshToken);
-        await saveMetadata();
-        await recordActivity({ accountId: identity.id, action: 'connection', outcome: 'added', source: 'auto-confirm' });
-        pending = null;
-        await store(() => chrome.storage.session.remove(PENDING_KEY));
-        await ensureAlarm(); await publish();
       } else {
         // New account: set up pending confirmation with auto-detected token.
         const candidate = { tabId: null, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: identity.id, identity };
@@ -856,7 +863,7 @@ importScripts('insights.js');
       }
       accounts.set(accountId, {
         accountId, identity, label: text(label ?? previous?.label ?? identity.username, stored.token).trim().slice(0, 80),
-        enabled: previous?.enabled ?? true, spinEnabled: previous?.spinEnabled ?? true,
+        enabled: previous?.enabled ?? false, spinEnabled: previous?.spinEnabled ?? false,
         blindBoxEnabled: previous?.blindBoxEnabled ?? false,
         blindBoxDay: previous?.blindBoxDay || null,
         resetTimezone: Object.hasOwn(RESET_ZONES, previous?.resetTimezone) ? previous.resetTimezone : DEFAULT_RESET_ZONE,
@@ -920,6 +927,7 @@ importScripts('insights.js');
         return { reconnected: true };
       }
       const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
+      extensionLoginTabs.add(tab.id);
       await waitForTabComplete(tab.id);
       await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } }).catch(() => {});
       await chrome.tabs.reload(tab.id).catch(() => {});
@@ -1448,6 +1456,10 @@ importScripts('insights.js');
       void autoDetectToken(message.token, message.refreshToken);
       return false;
     }
+    if (message?.type === 'login:autosubmit-check') {
+      Promise.resolve().then(() => sendResponse({ extensionLogin: extensionLoginTabs.has(sender.tab?.id) }));
+      return true;
+    }
     handle(message, sender).then(sendResponse, (error) => {
       sendResponse({ ok: false, error: publicError(error), ...(trustedUI(sender) ? { state: snapshot() } : {}) });
     });
@@ -1482,10 +1494,12 @@ importScripts('insights.js');
     void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source'); }).catch(() => {});
   });
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (extensionLoginTabs.has(tabId) && tab?.url && !/^\/login(\/|$)/.test(new URL(tab.url).pathname)) extensionLoginTabs.delete(tabId);
     if (tabId < 0 || changeInfo.status !== 'complete' || !loginTab(tab)) return;
     void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source'); }).catch(() => {});
   });
   for (const event of [chrome.tabs.onRemoved]) event.addListener((tabId) => {
+    extensionLoginTabs.delete(tabId);
     if (pending?.tabId === tabId) {
       pending = null;
       void store(() => chrome.storage.session.remove(PENDING_KEY)).then(publish).catch(() => {});

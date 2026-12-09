@@ -7,7 +7,7 @@ const helperSource = await readFile(new URL('../login-helper.js', import.meta.ur
 
 const tick = () => new Promise((resolve) => setTimeout(resolve, 10));
 
-function createDom({ pathname = '/login', email = '', password = '', submitDisabled = true, submitText = 'Đăng nhập' } = {}) {
+function createDom({ pathname = '/login', email = '', password = '', submitDisabled = true, submitText = 'Đăng nhập', extensionLogin = true, noResponse = false } = {}) {
   const emailEl = { value: email, disabled: false, offsetParent: {} };
   const passwordEl = { value: password, disabled: false, offsetParent: {} };
   const submitEl = { value: '', disabled: submitDisabled, offsetParent: {}, textContent: submitText, clickCount: 0,
@@ -36,7 +36,7 @@ function createDom({ pathname = '/login', email = '', password = '', submitDisab
     location: { origin: 'https://xingchiapi.com', pathname },
     document,
     MutationObserver,
-    chrome: { runtime: { id: 'synthetic', sendMessage: () => {} } },
+    chrome: { runtime: { id: 'synthetic', sendMessage: noResponse ? () => undefined : () => Promise.resolve({ extensionLogin }) } },
     setTimeout,
     clearTimeout,
     __loginHelperDebounceMs: 0,
@@ -108,4 +108,24 @@ test('không chạy trên trang không phải đăng nhập', async () => {
   await tick();
   assert.equal(dom.submitEl.clickCount, 0, 'không tự bấm đăng nhập trên trang khác');
   assert.equal(dom.inputListenerCount(), 0, 'không lắng nghe sự kiện trên trang khác');
+});
+
+test('không tự bấm khi tab không do tiện ích mở để đăng nhập', async () => {
+  const dom = createDom({ email: 'user@example.com', password: 'matkhau', submitDisabled: true, extensionLogin: false });
+  await tick();
+  dom.submitEl.disabled = false;
+  dom.fireMutation();
+  dom.fireInput();
+  await tick();
+  assert.equal(dom.submitEl.clickCount, 0, 'không bấm khi worker báo không phải tab đăng nhập của tiện ích');
+  assert.equal(dom.inputListenerCount(), 0, 'không lắng nghe sự kiện khi không phải tab của tiện ích');
+});
+
+test('không tự bấm khi worker không phản hồi', async () => {
+  const dom = createDom({ email: 'user@example.com', password: 'matkhau', submitDisabled: true, noResponse: true });
+  await tick();
+  dom.submitEl.disabled = false;
+  dom.fireMutation();
+  await tick();
+  assert.equal(dom.submitEl.clickCount, 0, 'không bấm khi không có phản hồi từ worker');
 });
