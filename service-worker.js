@@ -13,6 +13,8 @@ importScripts('insights.js');
   const TOKEN_PREFIX = 'xingchi.token.';
   const REFRESH_PREFIX = 'xingchi.refresh.';
   const ALARM_NAME = 'xingchi.reset';
+  const TICKET_ALARM_NAME = 'xingchi.tickets';
+  const CAPTURE_ALARM_NAME = 'xingchi.capture';
   const RESET_ZONES = { 'Asia/Shanghai': 8, 'Asia/Ho_Chi_Minh': 7, UTC: 0 };
   const DEFAULT_RESET_ZONE = 'Asia/Shanghai';
   const DAY = 24 * 60 * 60 * 1000;
@@ -23,9 +25,19 @@ importScripts('insights.js');
   const CAPTURE_TTL = 10 * 60 * 1000;
   const REQUEST_TIMEOUT = 15000;
   const ACCOUNT_SPACING = 2000;
+  const KEY_PAGE_SIZE = 10;
+  const workerInstance = crypto.randomUUID();
+  const keyViewVersion = (account) => `${workerInstance}:${account.revision}:${stopGeneration}`;
+  const keyReadPath = (path) => /^\/keys\?page=(?:[1-9]\d{0,3}|10000)&page_size=10$/.test(path)
+    || /^\/keys\/[1-9]\d{0,18}$/.test(path);
   const READ_PATHS = new Set([
     '/user/profile', '/user/checkin', '/user/welfare', '/user/dedicated-balance',
     '/usage/stats?period=today', '/lottery', '/lottery/blind-box',
+  ]);
+  const BALANCE_EVENTS = new Set([
+    'GET /api/v1/user/profile', 'GET /api/v1/auth/me',
+    'POST /api/v1/user/checkin', 'POST /api/v1/lottery/draw', 'POST /api/v1/lottery/blind-box/open',
+    'POST /api/v1/redeem', 'POST /api/v1/user/aff/transfer',
   ]);
   const SECTIONS = [
     ['checkin', '/user/checkin'], ['welfare', '/user/welfare'],
@@ -83,7 +95,7 @@ importScripts('insights.js');
   let registerProgress = null;
   let captureBusy = false;
   let confirmationBusy = false;
-  let reloginTarget = null;
+  let connectionError = null;
   let workTail = Promise.resolve();
   let storageTail = Promise.resolve();
   let alarmTail = Promise.resolve();
@@ -95,6 +107,9 @@ importScripts('insights.js');
   let initializationFailed = false;
   let queueTask = null;
   let queueAgain = false;
+  let balanceTask = null;
+  let balancesDirty = false;
+  let ticketRecheckPending = false;
   let lastSourceWake = -Infinity;
   const queue = { running: false, stopRequested: false, currentAccountId: null, completed: 0, total: 0 };
 
@@ -167,12 +182,20 @@ importScripts('insights.js');
     const supplied = explicitReset(account.dashboard?.checkin?.next_reset_at);
     return supplied > Date.now() ? supplied : calendarReset(account.resetTimezone);
   };
+  const restoreCompletion = (value) => Number.isSafeInteger(value) && value > Date.now()
+    && value <= Date.now() + DAY + RESET_GRACE ? value : 0;
   function rememberCheckin(account, status, token) {
     account.dashboard.checkin = metrics(status, token);
+    account.checkinDoneUntil = status?.claimed_today === true ? checkinReset(account) : 0;
     if (status?.claimed_today === true) account.checkinPendingUntil = 0;
     const pendingUntil = account.checkinPendingUntil > Date.now() ? account.checkinPendingUntil : 0;
-    account.nextCheckinAt = status?.claimed_today === true || pendingUntil
-      ? new Date(pendingUntil || checkinReset(account)).toISOString() : null;
+    account.nextCheckinAt = account.checkinDoneUntil || pendingUntil
+      ? new Date(account.checkinDoneUntil || pendingUntil).toISOString() : null;
+  }
+  function rememberLottery(account, status, token) {
+    account.dashboard.lottery = metrics(status, token);
+    account.spinEmptyUntil = !account.spinPending && status?.enabled === true && status?.available_tickets === 0
+      ? calendarReset(account.resetTimezone) : 0;
   }
   function restoreSpinPending(value) {
     if (!value || !Number.isSafeInteger(value.tickets) || value.tickets < 0 || !Number.isSafeInteger(value.draws) || value.draws < 0
@@ -193,7 +216,7 @@ importScripts('insights.js');
     }
     if (value.errors && typeof value.errors === 'object' && !Array.isArray(value.errors)) {
       dashboard.errors = {};
-      for (const [section] of SECTIONS) {
+      for (const section of ['profile', ...SECTIONS.map(([name]) => name)]) {
         const source = section === 'dedicatedBalance' && !Object.hasOwn(value.errors, section) ? 'dedicated' : section;
         if (!Object.hasOwn(value.errors, source)) continue;
         const code = value.errors[source]?.code;
@@ -217,11 +240,13 @@ importScripts('insights.js');
           spinEnabled: account.spinEnabled, resetTimezone: account.resetTimezone, spinPending: Boolean(account.spinPending),
           nextCheckinAt: account.nextCheckinAt, lastSpinResult: account.lastSpinResult, automationNotBefore: account.automationNotBefore,
           blindBoxEnabled: account.blindBoxEnabled, blindBoxDay: account.blindBoxDay, lastBlindBoxResult: account.lastBlindBoxResult,
-          status: account.status, busy: account.busy, dashboard,
+          status: account.status, busy: account.busy, busyKind: account.busy ? account.busyKind : null, dashboard,
+          keyViewVersion: keyViewVersion(account),
           lastCheckedAt: account.lastCheckedAt, usageCheckedAt: account.usageCheckedAt, lastResult: account.lastResult, error: account.error,
         };
       }),
       register: registerProgress,
+      connectionError,
       pending: pending ? {
         tabId: pending.tabId, accountId: pending.accountId, identity: pending.identity,
         status: pending.accountId ? 'awaiting-confirmation' : 'awaiting-capture', expiresAt: pending.expiresAt,
@@ -297,7 +322,9 @@ importScripts('insights.js');
         const balance = account?.dashboard?.profile?.balance;
         const resolvedBalance = mark.code !== 'LOW_BALANCE' || insights.settings.lowBalance === null
           || typeof balance === 'number' && Number.isFinite(balance) && balance >= insights.settings.lowBalance;
-        if (!account || !active.has(accountId) && resolvedBalance && Date.parse(account.lastCheckedAt) > mark.at) {
+        const checkedAt = mark.code === 'LOW_BALANCE'
+          ? Math.max(Date.parse(account?.lastCheckedAt) || 0, account?.balanceCheckedAt || 0) : Date.parse(account?.lastCheckedAt);
+        if (!account || !active.has(accountId) && resolvedBalance && checkedAt > mark.at) {
           delete insights.notified[accountId]; changed = true;
         }
       }
@@ -387,6 +414,25 @@ importScripts('insights.js');
     if (validToken(refreshToken)) await writeRefreshToken(accountId, refreshToken);
     else await clearRefreshToken(accountId);
   }
+  async function saveConnectionSession(accountId, token, refreshToken, candidate, expected, revision) {
+    const keys = [tokenKey(accountId), refreshKey(accountId)];
+    const previous = await chrome.storage.local.get(keys);
+    const sameAccount = () => accounts.get(accountId) === expected && expected?.revision === revision;
+    if (!sameAccount()) fail('CANCELLED');
+    if (candidate) await assertPending(candidate);
+    await saveSession(accountId, token, refreshToken);
+    if (!sameAccount() || candidate && (pending !== candidate || candidate.expiresAt <= Date.now())) {
+      if (sameAccount()) {
+        await store(async () => {
+          await chrome.storage.local.remove(keys);
+          if (Object.keys(previous).length) await chrome.storage.local.set(previous);
+        });
+      } else await clearToken(accountId);
+      if (candidate) await assertPending(candidate);
+      fail('CANCELLED');
+    }
+  }
+
   async function clearToken(accountId) {
     await store(() => chrome.storage.local.remove(tokenKey(accountId)));
     await store(() => chrome.storage.session.remove(tokenKey(accountId)));
@@ -394,8 +440,9 @@ importScripts('insights.js');
   }
 
   function saveMetadata() {
-    const metadata = [...accounts.values()].map(({ accountId, identity, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil, blindBoxEnabled, blindBoxDay }) => (
-      { accountId, identity: { ...identity }, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil, blindBoxEnabled, blindBoxDay }
+    const metadata = [...accounts.values()].map(({ accountId, identity, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil, checkinDoneUntil, spinEmptyUntil, blindBoxEnabled, blindBoxDay, lastCheckedAt, dashboard }) => (
+      { accountId, identity: { ...identity }, label, enabled, spinEnabled, resetTimezone, spinPending, checkinPendingUntil, checkinDoneUntil, spinEmptyUntil, blindBoxEnabled, blindBoxDay, lastCheckedAt,
+        balance: Number.isFinite(dashboard?.profile?.balance) ? dashboard.profile.balance : null }
     ));
     return store(() => chrome.storage.local.set({ [METADATA_KEY]: metadata }));
   }
@@ -412,7 +459,7 @@ importScripts('insights.js');
       await chrome.alarms.clear('xingchi.hourly-checkin');
       await chrome.alarms.clear('xingchi.daily-checkin');
       const deadlines = [...accounts.values()].flatMap((account) => [
-        ...(account.enabled ? [checkinReset(account)] : []),
+        ...(account.enabled ? [account.checkinDoneUntil > Date.now() ? account.checkinDoneUntil : checkinReset(account)] : []),
         ...(account.spinEnabled ? [calendarReset(account.resetTimezone)] : []),
       ]);
       if (deadlines.length) {
@@ -435,9 +482,8 @@ importScripts('insights.js');
     const [stored, session] = await Promise.all([
       chrome.storage.local.get(null), chrome.storage.session.get(null),
     ]);
-    // A session-scoped token is gone when the browser exits, which forced a full
-    // re-add after every restart. Move verified tokens into the extension's own
-    // storage and drop the session copies; the rest of the state still never persists.
+    // Move verified legacy tokens to their durable credential keys; only the last
+    // finite profile balance joins metadata, while other dashboard metrics stay session-only.
     const migratedTokens = {};
     const sessionTokenKeys = [];
     for (const [key, value] of Object.entries(session)) {
@@ -459,6 +505,21 @@ importScripts('insights.js');
       if (!accountId || idOf(entry?.identity?.id) !== accountId) continue;
       const credential = local[tokenKey(accountId)];
       const saved = previous.find((item) => item.accountId === accountId);
+      const checkinDoneUntil = Object.hasOwn(entry, 'checkinDoneUntil') ? restoreCompletion(entry.checkinDoneUntil)
+        : saved?.dashboard?.checkin?.claimed_today === true ? restoreCompletion(Date.parse(saved.nextCheckinAt)) : 0;
+      const spinEmptyUntil = restoreCompletion(entry.spinEmptyUntil);
+      let dashboard = restoreDashboard(saved?.dashboard, credential);
+      // Durable values, including a cleared balance, can be newer than the session snapshot.
+      const balance = Object.hasOwn(entry, 'balance') ? entry.balance : dashboard?.profile?.balance;
+      if (dashboard || Number.isFinite(balance)) {
+        dashboard = dashboard || {};
+        dashboard.profile = { ...dashboard.profile, balance: Number.isFinite(balance) ? balance : null };
+      }
+      if (checkinDoneUntil || spinEmptyUntil) {
+        dashboard = dashboard || {};
+        if (checkinDoneUntil) dashboard.checkin = { ...dashboard.checkin, claimed_today: true };
+        if (spinEmptyUntil) dashboard.lottery = { ...dashboard.lottery, enabled: true, available_tickets: 0 };
+      }
       accounts.set(accountId, {
         accountId, identity: identityOf(entry.identity, credential), label: text(entry.label, credential).slice(0, 80), enabled: entry.enabled === true,
         spinEnabled: entry.spinEnabled === true,
@@ -467,20 +528,32 @@ importScripts('insights.js');
         resetTimezone: Object.hasOwn(RESET_ZONES, entry.resetTimezone) ? entry.resetTimezone : DEFAULT_RESET_ZONE,
         spinPending: restoreSpinPending(entry.spinPending),
         checkinPendingUntil: Number.isFinite(entry.checkinPendingUntil) && entry.checkinPendingUntil > 0 ? entry.checkinPendingUntil : 0,
-        nextCheckinAt: typeof saved?.nextCheckinAt === 'string' && Number.isFinite(Date.parse(saved.nextCheckinAt)) ? saved.nextCheckinAt : null,
-        lastSpinResult: restoreSpinPending(entry.spinPending) ? { kind: 'uncertain', count: 0 } : null,
+        checkinDoneUntil, spinEmptyUntil,
+        nextCheckinAt: checkinDoneUntil ? new Date(checkinDoneUntil).toISOString()
+          : typeof saved?.nextCheckinAt === 'string' && Number.isFinite(Date.parse(saved.nextCheckinAt)) ? saved.nextCheckinAt : null,
+        lastSpinResult: restoreSpinPending(entry.spinPending) ? { kind: 'uncertain', count: 0 }
+          : spinEmptyUntil ? { kind: 'no-tickets', count: 0 } : null,
         lastBlindBoxResult: null,
         automationNotBefore: Number.isFinite(saved?.automationNotBefore) && saved.automationNotBefore < Date.now() + EVENT_COOLDOWN ? saved.automationNotBefore : 0,
         revision: ++revisionSequence, busy: false, controller: null,
         status: validToken(credential) ? 'ready' : 'needs-login',
-        dashboard: restoreDashboard(saved?.dashboard, credential),
-        lastCheckedAt: typeof saved?.lastCheckedAt === 'string' && Number.isFinite(Date.parse(saved.lastCheckedAt)) ? saved.lastCheckedAt : null,
+        dashboard,
+        lastCheckedAt: resetTimestamp(entry.lastCheckedAt) || resetTimestamp(saved?.lastCheckedAt),
         usageCheckedAt: resetTimestamp(saved?.usageCheckedAt),
         lastResult: null, error: null,
       });
     }
     const savedInsights = local[INSIGHTS_KEY];
     insights.history = insightsAPI.cleanHistory(savedInsights?.history, new Set(accounts.keys()));
+    const checkedOutcomes = new Set(['refreshed', 'partial', 'claimed', 'already-claimed', 'disabled', 'spun', 'no-tickets', 'daily-limit']);
+    for (const account of accounts.values()) {
+      if (!account.lastCheckedAt) {
+        const checked = insights.history.find((event) => event.accountId === account.accountId
+          && ['refresh', 'checkin', 'spin'].includes(event.action) && checkedOutcomes.has(event.outcome));
+        account.lastCheckedAt = checked?.at || null;
+      }
+    }
+    await saveMetadata();
     insights.settings = insightsAPI.settingsOf(savedInsights?.settings);
     insights.notified = insightsAPI.cleanNotified(savedInsights?.notified, new Set(accounts.keys()));
     insights.lastNoticeAt = Number.isFinite(savedInsights?.lastNoticeAt) && savedInsights.lastNoticeAt <= Date.now()
@@ -488,12 +561,20 @@ importScripts('insights.js');
     await saveInsights(true);
     await syncAlerts();
     const candidate = session[PENDING_KEY];
-    if (candidate && (candidate.tabId === null || Number.isInteger(candidate.tabId)) && candidate.expiresAt > Date.now()) {
+    if (candidate?.prepared === true && Number.isInteger(candidate.tabId) && candidate.tabId >= 0
+      && typeof candidate.nonce === 'string' && candidate.nonce.length > 0 && candidate.nonce.length <= 160
+      && Number.isFinite(candidate.expiresAt) && candidate.expiresAt > Date.now() && candidate.expiresAt <= Date.now() + CAPTURE_TTL) {
       pending = {
         tabId: candidate.tabId, nonce: text(candidate.nonce), expiresAt: candidate.expiresAt,
         accountId: idOf(candidate.accountId), identity: candidate.identity ? identityOf(candidate.identity, candidate.token) : null,
+        mode: candidate.mode, targetAccountId: idOf(candidate.targetAccountId), prepared: true,
       };
-    } else await chrome.storage.session.remove(PENDING_KEY);
+      await chrome.alarms.create(CAPTURE_ALARM_NAME, { when: pending.expiresAt });
+    } else {
+      if (candidate) connectionError = publicError(new WorkerError('CAPTURE_EXPIRED'));
+      await chrome.storage.session.remove(PENDING_KEY);
+      await chrome.alarms.clear(CAPTURE_ALARM_NAME);
+    }
     await ensureAlarm();
   }
 
@@ -501,7 +582,7 @@ importScripts('insights.js');
 
   async function request(path, token, method = 'GET', controller = new AbortController(), timezone = browserTimezone()) {
     if (!validToken(token)) fail('LOGIN_EXPIRED');
-    if (!(method === 'GET' && READ_PATHS.has(path) || method === 'POST' && ['/user/checkin', '/lottery/draw', '/lottery/blind-box/open'].includes(path))) fail('INVALID_MESSAGE');
+    if (!(method === 'GET' && (READ_PATHS.has(path) || keyReadPath(path)) || method === 'POST' && ['/user/checkin', '/lottery/draw', '/lottery/blind-box/open'].includes(path))) fail('INVALID_MESSAGE');
     if (controller.signal.aborted) fail('CANCELLED');
     let timedOut = false;
     const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT);
@@ -540,61 +621,87 @@ importScripts('insights.js');
     } finally { clearTimeout(timeout); }
   }
 
-  // Exchange the stored refresh token for a fresh access token (the site rotates the
-  // refresh token, so the new pair is persisted). Returns false when there is no usable
-  // refresh token or the exchange fails; callers then treat the session as expired.
-  async function refreshSession(accountId) {
+  // Renewal shares the job's cancellation guard; a late reply may not restore old credentials.
+  async function refreshSession(accountId, controller, current) {
     const refreshToken = await readRefreshToken(accountId);
+    current();
     if (!validToken(refreshToken)) return false;
+    let timedOut = false;
+    const timeout = setTimeout(() => { timedOut = true; controller.abort(); }, REQUEST_TIMEOUT);
+    let access; let nextRefresh;
     try {
       const response = await fetch(API_ROOT + '/auth/refresh', {
         method: 'POST', credentials: 'omit', redirect: 'error', cache: 'no-store',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ refresh_token: refreshToken }),
+        body: JSON.stringify({ refresh_token: refreshToken }), signal: controller.signal,
       });
-      if (!response.ok) return false;
+      if (timedOut) fail('TIMEOUT');
+      current();
+      if (response.status === 401) return false;
+      if (response.status === 429) fail('RATE_LIMITED');
+      if (!response.ok) fail('API_ERROR');
       const payload = await response.json();
+      if (timedOut) fail('TIMEOUT');
+      current();
+      if (payload?.code === 401) return false;
+      if (payload && 'code' in payload && payload.code !== 0 && payload.code !== 200) fail('API_ERROR');
       const data = payload?.data ?? payload;
-      const access = data?.access_token ?? data?.accessToken;
-      const nextRefresh = data?.refresh_token ?? data?.refreshToken ?? refreshToken;
-      if (!validToken(access)) return false;
-      // Verify the renewed access still belongs to this account before using it: a
-      // mismatched or stale pair must never be persisted or used to act as another account.
-      const profile = await fetch(API_ROOT + '/user/profile', {
-        method: 'GET', credentials: 'omit', redirect: 'error', cache: 'no-store',
-        headers: { Authorization: `Bearer ${access}`, Accept: 'application/json' },
-      });
-      if (profile.ok) {
-        const body = await profile.json().catch(() => null);
-        const data = body?.data ?? body;
-        const id = data?.id;
-        if (id && String(id) !== String(accountId)) {
-          await clearRefreshToken(accountId);
-          throw new WorkerError('IDENTITY_MISMATCH');
-        }
-      }
-      await saveSession(accountId, access, nextRefresh);
-      return true;
+      access = data?.access_token ?? data?.accessToken;
+      nextRefresh = data?.refresh_token ?? data?.refreshToken ?? refreshToken;
+      if (!validToken(access) || !validToken(nextRefresh)) fail('BAD_RESPONSE');
     } catch (error) {
-      if (error?.code === 'IDENTITY_MISMATCH') throw error;
-      return false;
-    }
+      if (timedOut) fail('TIMEOUT');
+      current();
+      if (error instanceof WorkerError) throw error;
+      fail('REQUEST_FAILED');
+    } finally { clearTimeout(timeout); }
+    const profile = await request('/user/profile', access, 'GET', controller);
+    current();
+    if (identityOf(profile, access).id !== accountId) fail('IDENTITY_MISMATCH');
+    const keys = [tokenKey(accountId), refreshKey(accountId)];
+    await store(async () => {
+      current();
+      const previous = await chrome.storage.local.get(keys);
+      await chrome.storage.session.remove(keys);
+      current();
+      await chrome.storage.local.set({ [tokenKey(accountId)]: access, [refreshKey(accountId)]: nextRefresh });
+      try { current(); } catch (error) {
+        // Restore inside storageTail, before a queued removal or reconnection can write.
+        await chrome.storage.local.remove(keys);
+        if (Object.keys(previous).length) await chrome.storage.local.set(previous);
+        throw error;
+      }
+    });
+    current();
+    return true;
   }
 
-  // Run a management call with the account's current access token, refreshing once on
-  // 401 when a refresh token is available. Used by the long-running operations (check-in,
-  // spin, dashboard refresh) so a mid-session expiry recovers instead of ending the job.
+  // Retry once only after a definite 401 and verified renewal of this same account.
   async function authedRequest(accountId, path, method = 'GET', controller = new AbortController(), timezone = browserTimezone()) {
+    const account = accounts.get(accountId);
+    const revision = account?.revision;
+    const generation = stopGeneration;
+    const current = () => {
+      if (!account || controller.signal.aborted) fail('CANCELLED');
+      assertCurrent(account, revision, generation);
+    };
     let token = await readToken(accountId);
+    current();
     if (!validToken(token)) fail('LOGIN_EXPIRED');
     try {
-      return await request(path, token, method, controller, timezone);
+      const result = await request(path, token, method, controller, timezone);
+      current();
+      return result;
     } catch (error) {
       if (error?.code !== 'LOGIN_EXPIRED') throw error;
-      if (!await refreshSession(accountId)) throw error;
+      current();
+      if (!await refreshSession(accountId, controller, current)) throw error;
       token = await readToken(accountId);
+      current();
       if (!validToken(token)) throw error;
-      return await request(path, token, method, controller, timezone);
+      const result = await request(path, token, method, controller, timezone);
+      current();
+      return result;
     }
   }
 
@@ -656,10 +763,52 @@ importScripts('insights.js');
     await publish();
   }
 
-  function currentPending() {
-    if (!pending) fail('NO_PENDING_TAB');
-    if (pending.expiresAt <= Date.now()) fail('CAPTURE_EXPIRED');
+  async function clearPending(candidate = pending, error = null) {
+    if (pending !== candidate) return;
+    pending = null;
+    connectionError = error;
+    await store(async () => {
+      await chrome.storage.session.remove(PENDING_KEY);
+      await chrome.alarms.clear(CAPTURE_ALARM_NAME);
+    });
+  }
+
+  async function expirePending() {
+    if (!pending || pending.expiresAt > Date.now()) return false;
+    await clearPending(pending, publicError(new WorkerError('CAPTURE_EXPIRED')));
+    return true;
+  }
+
+  async function currentPending() {
+    await expirePending();
+    if (!pending) fail(connectionError?.code || 'NO_PENDING_TAB');
     return pending;
+  }
+
+  async function assertPending(candidate) {
+    await expirePending();
+    if (pending !== candidate) fail('CAPTURE_EXPIRED');
+  }
+
+  async function beginPending(tabId, mode = 'add', targetAccountId = null) {
+    connectionError = null;
+    const candidate = { tabId, mode, targetAccountId, prepared: false, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null };
+    pending = candidate;
+    await store(async () => {
+      await chrome.storage.session.set({ [PENDING_KEY]: candidate });
+      await chrome.alarms.create(CAPTURE_ALARM_NAME, { when: candidate.expiresAt });
+    });
+  }
+
+  async function finishPreparing() {
+    const candidate = await currentPending();
+    candidate.prepared = true;
+    await store(() => chrome.storage.session.set({ [PENDING_KEY]: candidate }));
+  }
+
+  function connectionSender(sender) {
+    return pending?.prepared === true && sender?.id === chrome.runtime.id && sender.frameId === 0
+      && Number.isInteger(sender.tab?.id) && sender.tab.id === pending?.tabId && loginTab(sender);
   }
 
   async function waitForTabComplete(tabId, timeoutMs = 20000) {
@@ -684,18 +833,21 @@ importScripts('insights.js');
 
   async function addAccount() {
     if (captureBusy || confirmationBusy) fail('BUSY');
-    const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
-    extensionLoginTabs.add(tab.id);
-    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null };
-    await store(() => chrome.storage.session.set({ [PENDING_KEY]: pending }));
-    // Chờ trang đăng nhập load xong, xoá token phiên cũ, rồi reload để SPA
-    // tải lại trạng thái không phiên và hiện form đăng nhập cho tài khoản mới.
-    await waitForTabComplete(tab.id);
+    captureBusy = true;
     try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } });
-      await chrome.tabs.reload(tab.id);
-    } catch { /* Trang có thể chặn inject; user vẫn đăng nhập được và auto-detect bắt token. */ }
-    await publish();
+      const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
+      extensionLoginTabs.add(tab.id);
+      await beginPending(tab.id);
+      // Chờ trang đăng nhập load xong, xoá token phiên cũ, rồi reload để SPA
+      // tải lại trạng thái không phiên và hiện form đăng nhập cho tài khoản mới.
+      await waitForTabComplete(tab.id);
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } });
+        await chrome.tabs.reload(tab.id);
+        await finishPreparing();
+      } catch { await clearPending(); fail('CAPTURE_FAILED'); }
+      await publish();
+    } finally { captureBusy = false; }
   }
 
   async function registerAccount(email, password, invite) {
@@ -703,172 +855,140 @@ importScripts('insights.js');
     if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) fail('INVALID_REGISTER');
     if (typeof password !== 'string' || password.length < 6) fail('INVALID_REGISTER');
     if (invite !== undefined && invite !== null && (typeof invite !== 'string' || invite.length > 120)) fail('INVALID_MESSAGE');
-    const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/register', active: true });
-    pending = { tabId: tab.id, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: null, identity: null, mode: 'register' };
-    await store(() => chrome.storage.session.set({ [PENDING_KEY]: pending }));
-    await waitForTabComplete(tab.id);
-    // Xoá session cũ rồi ĐIỀU HƯỚNG CỨNG về /register. Không dùng tabs.reload(): nếu site đã
-    // redirect /register -> /dashboard (hay /login?redirect=/dashboard) do session cũ, reload
-    // sẽ nạp lại URL đó và tab kẹt, helper (chỉ chạy trên /register) không điền được.
-    // Xoá token rồi push đúng /register để form luôn sạch; token MỚI (nếu đăng ký tự đăng
-    // nhập) do site-bridge phát hiện để auto-add acc.
-    const cleanSession = async () => {
-      try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); sessionStorage.clear(); } catch {} } });
-      } catch { /* Không xoá được token vẫn thử điều hướng /register. */ }
-    };
-    const currentTabUrl = async () => { try { return (await chrome.tabs.get(tab.id)).url || ''; } catch { return ''; } };
-    await cleanSession();
-    await chrome.tabs.update(tab.id, { url: SITE_ORIGIN + '/register' });
-    await waitForTabComplete(tab.id);
-    // Site có thể redirect lại nếu còn session/cookie; lặp tối đa 2 lần để chắc chắn đứng trên /register.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const url = await currentTabUrl();
-      if (url.includes('/register') && !url.includes('/login')) break;
+    captureBusy = true;
+    try {
+      const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/register', active: true });
+      await beginPending(tab.id, 'register');
+      await waitForTabComplete(tab.id);
+      // Xoá session cũ rồi ĐIỀU HƯỚNG CỨNG về /register. Không dùng tabs.reload(): nếu site đã
+      // redirect /register -> /dashboard (hay /login?redirect=/dashboard) do session cũ, reload
+      // sẽ nạp lại URL đó và tab kẹt, helper (chỉ chạy trên /register) không điền được.
+      // Xoá token rồi push đúng /register để form luôn sạch; token MỚI (nếu đăng ký tự đăng
+      // nhập) do site-bridge phát hiện để auto-add acc.
+      const cleanSession = async () => {
+        try {
+          await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); sessionStorage.clear(); } catch {} } });
+        } catch { /* Không xoá được token vẫn thử điều hướng /register. */ }
+      };
+      const currentTabUrl = async () => { try { return (await chrome.tabs.get(tab.id)).url || ''; } catch { return ''; } };
       await cleanSession();
       await chrome.tabs.update(tab.id, { url: SITE_ORIGIN + '/register' });
       await waitForTabComplete(tab.id);
-    }
-    const finalUrl = await currentTabUrl();
-    if (!(finalUrl.includes('/register') && !finalUrl.includes('/login'))) {
-      registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'register-tab-unavailable' };
-      await publish();
-      return;
-    }
-    // Gửi thông tin cho content-script điền form. Mật khẩu chỉ đi qua message
-    // trong bộ nhớ, KHÔNG ghi vào storage/snapshot/log nào. Thử lại vài lần vì
-    // content-script (document_idle) có thể chưa đăng ký listener ngay sau reload.
-    let delivered = false;
-    for (let attempt = 0; attempt < 10 && !delivered; attempt++) {
-      try {
-        await chrome.tabs.sendMessage(tab.id, { type: 'register:start', email, password, invite: invite || '' }, { frameId: 0 });
-        delivered = true;
-      } catch {
-        if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 250));
+      // Site có thể redirect lại nếu còn session/cookie; lặp tối đa 2 lần để chắc chắn đứng trên /register.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const url = await currentTabUrl();
+        if (url.includes('/register') && !url.includes('/login')) break;
+        await cleanSession();
+        await chrome.tabs.update(tab.id, { url: SITE_ORIGIN + '/register' });
+        await waitForTabComplete(tab.id);
       }
-    }
-    if (!delivered) registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'helper-unavailable' };
-    else registerProgress = { code: 'opened', at: Date.now(), hasSession: false };
-    await publish();
-  }
-
-  async function autoDetectToken(token, refreshToken) {
-    if (typeof token !== 'string' || !validToken(token)) return;
-    if (captureBusy || confirmationBusy) return;
-    // Prevent duplicate verification for the same token.
-    if ([...accounts.values()].some((account) => account.identity.username === token.slice(0, 32))) return;
-    if (pending?.identity && pending.identity.username === token.slice(0, 32)) return;
-    captureBusy = true;
-    try {
-      const identity = identityOf(await request('/user/profile', token), token);
-      if (reloginTarget != null && identity.id !== reloginTarget) return;
-      const existing = accounts.get(identity.id);
-      if (existing) {
-        // Reconnect existing account with new token.
-        existing.revision = ++revisionSequence;
-        existing.controller?.abort();
-        existing.status = 'needs-login';
-        await saveSession(identity.id, token, refreshToken);
-        existing.status = 'ready';
-        existing.identity = identity;
-        await saveMetadata();
-        await recordActivity({ accountId: identity.id, action: 'connection', outcome: 'reconnected', source: 'auto-detect' });
-        await ensureAlarm(); await publish();
-        if (reloginTarget != null) reloginTarget = null;
-      } else {
-        // New account: set up pending confirmation with auto-detected token.
-        const candidate = { tabId: null, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: identity.id, identity };
-        pending = candidate;
-        await store(() => chrome.storage.session.set({ [PENDING_KEY]: { ...candidate, token, refreshToken } }));
+      const finalUrl = await currentTabUrl();
+      if (!(finalUrl.includes('/register') && !finalUrl.includes('/login'))) {
+        registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'register-tab-unavailable' };
         await publish();
+        return;
       }
-    } catch (error) {
-      // Ignore verification errors; user can still manually add if needed.
-      if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') {
-        const accountId = [...accounts.values()].find((account) => account.status === 'ready')?.accountId;
-        if (accountId) {
-          const account = accounts.get(accountId);
-          account.status = error.code === 'LOGIN_EXPIRED' ? 'expired' : 'identity-mismatch';
-          await publish();
+      // Gửi thông tin cho content-script điền form. Mật khẩu chỉ đi qua message
+      // trong bộ nhớ, KHÔNG ghi vào storage/snapshot/log nào. Thử lại vài lần vì
+      // content-script (document_idle) có thể chưa đăng ký listener ngay sau reload.
+      let delivered = false;
+      for (let attempt = 0; attempt < 10 && !delivered; attempt++) {
+        try {
+          await chrome.tabs.sendMessage(tab.id, { type: 'register:start', email, password, invite: invite || '' }, { frameId: 0 });
+          delivered = true;
+        } catch {
+          if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 250));
         }
       }
+      if (!delivered) registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'helper-unavailable' };
+      else registerProgress = { code: 'opened', at: Date.now(), hasSession: false };
+      await finishPreparing();
+      await publish();
     } finally { captureBusy = false; }
   }
 
-  async function manualAccount(token) {
-    if (captureBusy || confirmationBusy) fail('BUSY');
+  async function acceptSession(candidate, token, refreshToken) {
+    const identity = identityOf(await request('/user/profile', token), token);
+    await assertPending(candidate);
+    if (candidate.targetAccountId && identity.id !== candidate.targetAccountId) fail('IDENTITY_MISMATCH');
+    if (candidate.targetAccountId) {
+      await reconnectSession(candidate.targetAccountId, token, refreshToken, identity, candidate);
+    } else {
+      candidate.accountId = identity.id;
+      candidate.identity = identity;
+      await store(() => chrome.storage.session.set({ [PENDING_KEY]: { ...candidate, token, refreshToken } }));
+      await assertPending(candidate);
+    }
+    connectionError = null;
+    await publish();
+  }
+
+  async function autoDetectToken(message, sender) {
+    await expirePending();
+    if (!connectionSender(sender) || !pending || pending.accountId || message.nonce !== pending.nonce
+      || captureBusy || confirmationBusy || !validToken(message.token)) return;
+    const candidate = pending;
     captureBusy = true;
     try {
-      pending = null;
-      await store(() => chrome.storage.session.remove(PENDING_KEY));
-      if (!validToken(token)) fail('NO_TOKEN');
-      const identity = identityOf(await request('/user/profile', token), token);
-      const candidate = { tabId: null, nonce: crypto.randomUUID(), expiresAt: Date.now() + CAPTURE_TTL, accountId: identity.id, identity };
-      pending = candidate;
-      await store(() => chrome.storage.session.set({ [PENDING_KEY]: { ...candidate, token } }));
+      await acceptSession(candidate, message.token, validToken(message.refreshToken) ? message.refreshToken : null);
+    } catch (error) {
+      // A failed website credential cannot identify which saved account owns it.
+      if (pending === candidate) connectionError = publicError(error);
       await publish();
     } finally { captureBusy = false; }
   }
 
   async function captureAccount() {
     if (captureBusy || confirmationBusy) fail('BUSY');
-    const candidate = currentPending();
-    if (captureBusy || confirmationBusy) fail('BUSY');
-    if (candidate.tabId === null) fail('NO_PENDING_TAB');
     captureBusy = true;
     try {
+      const candidate = await currentPending();
       candidate.accountId = null;
       candidate.identity = null;
+      connectionError = null;
       await store(() => chrome.storage.session.set({ [PENDING_KEY]: candidate }));
       const tab = await chrome.tabs.get(candidate.tabId);
       if (!loginTab(tab)) fail('WRONG_TAB');
       const captured = await chrome.tabs.sendMessage(candidate.tabId, { type: 'site:capture', nonce: candidate.nonce }, { frameId: 0 });
-      if (pending !== candidate || candidate.expiresAt <= Date.now()) fail('CAPTURE_EXPIRED');
+      await assertPending(candidate);
       if (!loginTab(await chrome.tabs.get(candidate.tabId))) fail('WRONG_TAB');
       if (!captured?.ok) fail(captured?.code === 'NO_TOKEN' ? 'NO_TOKEN' : 'CAPTURE_FAILED');
       if (captured.nonce !== candidate.nonce) fail('CAPTURE_FAILED');
       if (!validToken(captured.token)) fail('NO_TOKEN');
-      candidate.refreshToken = validToken(captured.refreshToken) ? captured.refreshToken : null;
-      const identity = identityOf(await request('/user/profile', captured.token), captured.token);
-      if (pending !== candidate || candidate.expiresAt <= Date.now()) fail('CAPTURE_EXPIRED');
-      candidate.accountId = identity.id;
-      candidate.identity = identity;
-      await store(() => chrome.storage.session.set({ [PENDING_KEY]: { ...candidate, token: captured.token } }));
-      if (pending !== candidate) {
-        await store(() => chrome.storage.session.remove(PENDING_KEY));
-        fail('CAPTURE_EXPIRED');
-      }
-      await publish();
+      await acceptSession(candidate, captured.token, validToken(captured.refreshToken) ? captured.refreshToken : null);
     } finally { captureBusy = false; }
   }
 
   async function confirmAccount(accountId, label) {
     if (captureBusy || confirmationBusy) fail('BUSY');
-    const candidate = currentPending();
-    if (!candidate.accountId || candidate.accountId !== accountId) fail('IDENTITY_MISMATCH');
     confirmationBusy = true;
     try {
+      const candidate = await currentPending();
+      if (!candidate.accountId || candidate.accountId !== accountId) fail('IDENTITY_MISMATCH');
       const stored = (await chrome.storage.session.get(PENDING_KEY))[PENDING_KEY];
       if (!stored || stored.nonce !== candidate.nonce || !validToken(stored.token)) fail('NO_TOKEN');
       const identity = identityOf(await request('/user/profile', stored.token), stored.token);
       if (identity.id !== accountId) fail('IDENTITY_MISMATCH');
-      if (pending !== candidate || candidate.expiresAt <= Date.now()) fail('CAPTURE_EXPIRED');
+      await assertPending(candidate);
       const previous = accounts.get(accountId);
+      const previousStatus = previous?.status;
       if (previous) { previous.revision = ++revisionSequence; previous.controller?.abort(); previous.status = 'needs-login'; }
       const previousRevision = previous?.revision;
-      await saveSession(accountId, stored.token, stored.refreshToken);
-      if (pending !== candidate || accounts.get(accountId) !== previous || previous?.revision !== previousRevision) {
-        await clearToken(accountId);
-        fail('CANCELLED');
+      try {
+        await saveConnectionSession(accountId, stored.token, stored.refreshToken, candidate, previous, previousRevision);
+      } catch (error) {
+        if (previous && accounts.get(accountId) === previous && previous.revision === previousRevision) previous.status = previousStatus;
+        throw error;
       }
       accounts.set(accountId, {
         accountId, identity, label: text(label ?? previous?.label ?? identity.username, stored.token).trim().slice(0, 80),
-        enabled: previous?.enabled ?? false, spinEnabled: previous?.spinEnabled ?? false,
+        enabled: previous?.enabled ?? true, spinEnabled: previous?.spinEnabled ?? true,
         blindBoxEnabled: previous?.blindBoxEnabled ?? false,
         blindBoxDay: previous?.blindBoxDay || null,
         resetTimezone: Object.hasOwn(RESET_ZONES, previous?.resetTimezone) ? previous.resetTimezone : DEFAULT_RESET_ZONE,
         spinPending: restoreSpinPending(previous?.spinPending),
         checkinPendingUntil: Number.isFinite(previous?.checkinPendingUntil) ? previous.checkinPendingUntil : 0,
+        checkinDoneUntil: previous?.checkinDoneUntil || 0, spinEmptyUntil: 0,
         nextCheckinAt: previous?.nextCheckinAt || null,
         lastSpinResult: previous?.lastSpinResult || null,
         lastBlindBoxResult: previous?.lastBlindBoxResult || null,
@@ -877,20 +997,22 @@ importScripts('insights.js');
         status: 'ready', busy: false, controller: null, dashboard: previous?.dashboard || null,
         lastCheckedAt: previous?.lastCheckedAt || null, usageCheckedAt: previous?.usageCheckedAt || null, lastResult: null, error: null,
       });
-      pending = null;
-      await store(() => chrome.storage.session.remove(PENDING_KEY));
+      await clearPending(candidate);
       await saveMetadata();
       await recordActivity({ accountId, action: 'connection', outcome: 'connected', source: 'manual' });
       await ensureAlarm(); await publish();
     } finally { confirmationBusy = false; }
   }
 
-  async function reconnectSession(accountId, token, refreshToken, identity) {
+  async function reconnectSession(accountId, token, refreshToken, identity, candidate = null) {
     const account = accounts.get(accountId);
     if (!account) return;
     account.revision = ++revisionSequence;
+    const revision = account.revision;
     account.controller?.abort();
-    await saveSession(accountId, token, refreshToken);
+    await saveConnectionSession(accountId, token, refreshToken, candidate, account, revision);
+    if (candidate) await clearPending(candidate);
+    if (accounts.get(accountId) !== account || account.revision !== revision) fail('CANCELLED');
     account.status = 'ready';
     account.identity = identity;
     account.error = null;
@@ -928,10 +1050,13 @@ importScripts('insights.js');
       }
       const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
       extensionLoginTabs.add(tab.id);
+      await beginPending(tab.id, 'relogin', accountId);
       await waitForTabComplete(tab.id);
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } }).catch(() => {});
-      await chrome.tabs.reload(tab.id).catch(() => {});
-      reloginTarget = accountId;
+      try {
+        await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } });
+        await chrome.tabs.reload(tab.id);
+        await finishPreparing();
+      } catch { await clearPending(); fail('CAPTURE_FAILED'); }
       await publish();
       return { openedLogin: true, tabId: tab.id };
     } finally { captureBusy = false; }
@@ -951,11 +1076,7 @@ importScripts('insights.js');
       accounts.delete(accountId);
       await saveInsights();
       await clearToken(accountId);
-      if (reloginTarget === accountId) reloginTarget = null;
-      if (pending?.accountId === accountId) {
-        pending = null;
-        await store(() => chrome.storage.session.remove(PENDING_KEY));
-      }
+      if (pending?.accountId === accountId || pending?.targetAccountId === accountId) await clearPending();
     } else account.enabled = enabled;
     await saveMetadata(); await ensureAlarm(); await publish();
   }
@@ -970,11 +1091,16 @@ importScripts('insights.js');
       || (hasZone && !Object.hasOwn(RESET_ZONES, options.resetTimezone))) fail('INVALID_MESSAGE');
     account.revision = ++revisionSequence;
     account.controller?.abort();
-    if (hasSpin) account.spinEnabled = options.spinEnabled;
+    if (hasSpin) {
+      account.spinEnabled = options.spinEnabled;
+      if (options.spinEnabled) account.spinEmptyUntil = 0;
+    }
     if (hasBox) account.blindBoxEnabled = options.blindBoxEnabled;
     if (hasZone) {
       account.resetTimezone = options.resetTimezone;
       account.nextCheckinAt = null;
+      account.checkinDoneUntil = 0;
+      account.spinEmptyUntil = 0;
     }
     await saveMetadata(); await ensureAlarm(); await publish();
   }
@@ -982,6 +1108,46 @@ importScripts('insights.js');
   function assertCurrent(account, revision, generation, kind) {
     if (accounts.get(account.accountId) !== account || account.revision !== revision || generation !== stopGeneration) fail('CANCELLED');
     if (kind === 'checkin' && !account.enabled) fail('DISABLED');
+  }
+
+  async function refreshProfile(account, controller, revision, generation, kind) {
+    const profile = await authedRequest(account.accountId, '/user/profile', 'GET', controller);
+    assertCurrent(account, revision, generation, kind);
+    const token = await readToken(account.accountId);
+    assertCurrent(account, revision, generation, kind);
+    if (identityOf(profile, token).id !== account.accountId) fail('IDENTITY_MISMATCH');
+    account.dashboard = account.dashboard || {};
+    account.dashboard.profile = { ...metrics(profile, token), balance: Number.isFinite(profile.balance) ? profile.balance : null };
+    account.balanceCheckedAt = Date.now();
+    if (account.dashboard.errors) delete account.dashboard.errors.profile;
+  }
+
+  function profileError(account, error) {
+    account.dashboard = account.dashboard || {};
+    account.dashboard.errors = { ...account.dashboard.errors, profile: publicError(error) };
+  }
+
+  async function mutateAndRefresh(account, path, controller, revision, generation, kind) {
+    let result; let actionError;
+    try { result = await authedRequest(account.accountId, path, 'POST', controller); }
+    catch (error) { actionError = error; }
+    if (actionError?.code === 'LOGIN_EXPIRED' || actionError?.code === 'IDENTITY_MISMATCH') throw actionError;
+    assertCurrent(account, revision, generation, kind);
+    // Balance failures must not abort the action's counter verification.
+    const balanceController = new AbortController();
+    account.controller = balanceController;
+    try {
+      await refreshProfile(account, balanceController, revision, generation, kind);
+      await saveMetadata(); await publish();
+    } catch (error) {
+      assertCurrent(account, revision, generation, kind);
+      if (error.code === 'CANCELLED' || error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+      if (error.code !== 'CANCELLED') profileError(account, error);
+    } finally {
+      if (accounts.get(account.accountId) === account && account.controller === balanceController) account.controller = controller;
+    }
+    if (actionError) throw actionError;
+    return result;
   }
 
   function sourceDay(value, zone) {
@@ -1009,7 +1175,7 @@ importScripts('insights.js');
 
   async function checkinTask(account, token, controller, revision, generation, kind, force = false) {
     if (!account.enabled) return { kind: 'disabled' };
-    if (!force && account.dashboard?.checkin?.claimed_today === true && Date.parse(account.nextCheckinAt) > Date.now()) {
+    if (!force && account.checkinDoneUntil > Date.now()) {
       return { kind: 'already-claimed' };
     }
     const status = await authedRequest(account.accountId, '/user/checkin', 'GET', controller, account.resetTimezone);
@@ -1025,11 +1191,12 @@ importScripts('insights.js');
     if (status?.enabled !== true || status?.claimed_today !== false) fail('CHECKIN_UNKNOWN');
     if (account.checkinPendingUntil > Date.now()) return { kind: 'submitted-unverified' };
     account.checkinPendingUntil = 0;
+    account.spinEmptyUntil = 0;
     assertCurrent(account, revision, generation, kind);
     account.checkinPendingUntil = checkinReset(account);
     await saveMetadata();
     let alreadyClaimed = false;
-    try { await authedRequest(account.accountId, '/user/checkin', 'POST', controller); }
+    try { await mutateAndRefresh(account, '/user/checkin', controller, revision, generation, kind); }
     catch (error) {
       if (error.code !== 'CHECKIN_ALREADY_CLAIMED') throw error;
       alreadyClaimed = true;
@@ -1047,7 +1214,7 @@ importScripts('insights.js');
     account.dashboard = account.dashboard || {};
     let status = await authedRequest(account.accountId, '/lottery', 'GET', controller, account.resetTimezone);
     assertCurrent(account, revision, generation, kind);
-    account.dashboard.lottery = metrics(status, token);
+    rememberLottery(account, status, token);
     let count = 0;
     if (!account.spinPending && status?.enabled === false) {
       account.lastSpinResult = { kind: 'disabled', count };
@@ -1069,6 +1236,7 @@ importScripts('insights.js');
       }
       if (spinConfirmed(status, account.spinPending, account.resetTimezone)) count = 1;
       account.spinPending = null;
+      rememberLottery(account, status, token);
       await saveMetadata();
     }
     while (count < MAX_SPINS_PER_EVENT) {
@@ -1091,13 +1259,13 @@ importScripts('insights.js');
       await saveMetadata();
       let result;
       try {
-        result = await authedRequest(account.accountId, '/lottery/draw', 'POST', controller);
+        result = await mutateAndRefresh(account, '/lottery/draw', controller, revision, generation, kind);
         assertCurrent(account, revision, generation, kind);
         status = await authedRequest(account.accountId, '/lottery', 'GET', controller, account.resetTimezone);
         assertCurrent(account, revision, generation, kind);
       } catch (error) {
         account.lastSpinResult = { kind: 'uncertain', count };
-        if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+        if (error.code === 'CANCELLED' || error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
         account.error = publicError(new WorkerError('SPIN_UNCERTAIN'));
         return account.lastSpinResult;
       }
@@ -1109,6 +1277,7 @@ importScripts('insights.js');
       }
       count++;
       account.spinPending = null;
+      rememberLottery(account, status, token);
       account.lastSpinResult = { kind: 'spun', count, result: metrics(result, token) };
       await saveMetadata();
     }
@@ -1133,7 +1302,7 @@ importScripts('insights.js');
     try {
       while (count < MAX_BLIND_BOXES_PER_EVENT && available > 0) {
         assertCurrent(account, revision, generation, kind);
-        const result = await authedRequest(account.accountId, '/lottery/blind-box/open', 'POST', controller);
+        const result = await mutateAndRefresh(account, '/lottery/blind-box/open', controller, revision, generation, kind);
         assertCurrent(account, revision, generation, kind);
         if (!Number.isFinite(result?.available)) {
           account.blindBoxDay = today;
@@ -1145,7 +1314,7 @@ importScripts('insights.js');
         account.dashboard.blindBox = { ...(account.dashboard.blindBox || {}), available, used: usedBefore + count };
       }
     } catch (error) {
-      if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+      if (error.code === 'CANCELLED' || error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
       account.blindBoxDay = today;
       account.lastBlindBoxResult = { kind: 'error', count };
       return account.lastBlindBoxResult;
@@ -1173,14 +1342,32 @@ importScripts('insights.js');
     const controller = new AbortController();
     account.controller = controller;
     account.busy = true;
+    account.busyKind = kind;
+    if (kind === 'balance') {
+      try {
+        await publish();
+        await refreshProfile(account, controller, revision, generation, kind);
+      } catch (error) {
+        if (accounts.get(accountId) !== account || account.revision !== revision || generation !== stopGeneration) return { kind: 'cancelled' };
+        if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') {
+          account.status = error.code === 'LOGIN_EXPIRED' ? 'expired' : 'identity-mismatch';
+          account.dashboard = null; account.error = publicError(error);
+          await clearToken(accountId);
+        } else if (error.code !== 'CANCELLED') profileError(account, error);
+      } finally {
+        if (accounts.get(accountId) === account) {
+          account.busy = false; account.busyKind = null; account.controller = null;
+          await saveMetadata();
+        }
+        nextAccountAt = Date.now() + ACCOUNT_SPACING;
+        await publish();
+      }
+      return { kind: 'balance' };
+    }
     account.error = null;
     try {
       await publish();
-      const profile = await authedRequest(accountId, '/user/profile', 'GET', controller);
-      assertCurrent(account, revision, generation, kind);
-      if (identityOf(profile, token).id !== accountId) fail('IDENTITY_MISMATCH');
-      account.dashboard = account.dashboard || {};
-      account.dashboard.profile = metrics(profile, token);
+      await refreshProfile(account, controller, revision, generation, kind);
       if (kind === 'refresh') {
         const errors = {};
         for (const [section, path] of SECTIONS) {
@@ -1189,12 +1376,15 @@ importScripts('insights.js');
             const data = await authedRequest(accountId, path, 'GET', controller, section === 'checkin' || section === 'lottery' ? account.resetTimezone : browserTimezone());
             assertCurrent(account, revision, generation, kind);
             if (section === 'checkin') rememberCheckin(account, data, token);
+            else if (section === 'lottery') rememberLottery(account, data, token);
             else account.dashboard[section] = metrics(data, token);
             if (section === 'usage') account.usageCheckedAt = new Date().toISOString();
           } catch (error) {
             assertCurrent(account, revision, generation, kind);
             if (error.code === 'LOGIN_EXPIRED' || controller.signal.aborted) throw error;
             account.dashboard[section] = null;
+            if (section === 'checkin') account.checkinDoneUntil = 0;
+            if (section === 'lottery') account.spinEmptyUntil = 0;
             if (section === 'usage') account.usageCheckedAt = null;
             errors[section] = publicError(error);
           }
@@ -1209,15 +1399,15 @@ importScripts('insights.js');
         if (kind === 'automation' && account.enabled) {
           try { outcome.checkin = await checkinTask(account, token, controller, revision, generation, kind); }
           catch (error) {
-            if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+            if (error.code === 'CANCELLED' || error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
             account.error = publicError(error);
             outcome.checkin = { kind: 'error' };
           }
         }
-        if (account.spinEnabled && !controller.signal.aborted) {
+        if (account.spinEnabled && (account.spinPending || !(account.spinEmptyUntil > Date.now())) && !controller.signal.aborted) {
           try { outcome.spin = await spinTask(account, token, controller, revision, generation, kind, kind === 'resumeSpin'); }
           catch (error) {
-            if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+            if (error.code === 'CANCELLED' || error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
             account.error = publicError(error);
             outcome.spin = { kind: 'error' };
           }
@@ -1225,7 +1415,7 @@ importScripts('insights.js');
         if (account.blindBoxEnabled && !controller.signal.aborted) {
           try { outcome.blindBox = await blindBoxTask(account, token, controller, revision, generation, kind); }
           catch (error) {
-            if (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
+            if (error.code === 'CANCELLED' || error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH') throw error;
             account.error = publicError(error);
             outcome.blindBox = { kind: 'error' };
           }
@@ -1249,10 +1439,14 @@ importScripts('insights.js');
     } finally {
       if (accounts.get(accountId) === account) {
         account.busy = false;
+        account.busyKind = null;
         account.controller = null;
       }
       nextAccountAt = Date.now() + ACCOUNT_SPACING;
-      if (accounts.get(accountId) === account && account.revision === revision) await recordJob(account, kind, source);
+      if (accounts.get(accountId) === account && account.revision === revision) {
+        await saveMetadata();
+        await recordJob(account, kind, source);
+      }
       await ensureAlarm();
       await publish();
     }
@@ -1280,6 +1474,145 @@ importScripts('insights.js');
     return task;
   }
 
+  function refreshBalances() {
+    balancesDirty = true;
+    if (balanceTask) return balanceTask;
+    const generation = stopGeneration;
+    const task = Promise.resolve().then(async () => {
+      while (balancesDirty && generation === stopGeneration) {
+        balancesDirty = false;
+        const selected = [...accounts.values()].filter((account) => account.status === 'ready')
+          .map((account) => ({ account, revision: account.revision }));
+        for (const { account, revision } of selected) {
+          if (generation !== stopGeneration) return;
+          if (accounts.get(account.accountId) !== account || account.revision !== revision || account.status !== 'ready') continue;
+          await scheduleJob(account.accountId, 'balance', generation, 'source');
+        }
+      }
+    });
+    balanceTask = task;
+    task.finally(() => {
+      if (balanceTask !== task) return;
+      balanceTask = null;
+      if (balancesDirty) void refreshBalances().catch(() => {});
+    }).catch(() => {});
+    return task;
+  }
+
+  function automationDue(account) {
+    return account.enabled && !(account.checkinDoneUntil > Date.now())
+      || account.spinEnabled && (account.spinPending || !(account.spinEmptyUntil > Date.now()))
+      || account.blindBoxEnabled && account.blindBoxDay !== sourceDay(Date.now(), account.resetTimezone);
+  }
+
+  function recheckEmptyTickets() {
+    if (!ticketRecheckPending) return;
+    ticketRecheckPending = false;
+    for (const account of accounts.values()) account.spinEmptyUntil = 0;
+  }
+
+  function keyMetadata(data, accountId, page, credentials) {
+    if (!data || !Array.isArray(data.items) || data.items.length > KEY_PAGE_SIZE || data.page !== page
+      || data.page_size !== KEY_PAGE_SIZE || !Number.isSafeInteger(data.total) || data.total < data.items.length
+      || !Number.isSafeInteger(data.pages) || data.pages < 1 || data.pages > 10000 || page > data.pages) fail('BAD_RESPONSE');
+    const secrets = [...credentials, ...data.items.map((item) => item?.key)].filter((value) => typeof value === 'string' && value.length);
+    const ids = new Set();
+    const items = data.items.map((item) => {
+      const id = idOf(item?.id);
+      if (!id || ids.has(id) || idOf(item?.user_id) !== accountId) fail('BAD_RESPONSE');
+      ids.add(id);
+      let name = typeof item.name === 'string' ? item.name : '';
+      for (const secret of secrets) name = name.split(secret).join('[ẩn]');
+      name = name.replace(/[\x00-\x1f\x7f]/g, ' ').trim().slice(0, 80) || 'API key';
+      return { id, name, status: ['active', 'inactive', 'quota_exhausted', 'expired'].includes(item.status) ? item.status : 'unknown' };
+    });
+    return { items, page, pages: data.pages, total: data.total };
+  }
+
+  function readAccountKeys(accountId, version, page, keyId = null) {
+    const account = accountFor(accountId);
+    const revision = account.revision;
+    const generation = stopGeneration;
+    const controller = new AbortController();
+    const current = () => {
+      assertCurrent(account, revision, generation);
+      if (controller.signal.aborted || version !== keyViewVersion(account)) fail('CANCELLED');
+    };
+    current();
+    if (account.status !== 'ready') fail('LOGIN_EXPIRED');
+    let resolveResult; let rejectResult;
+    const result = new Promise((resolve, reject) => { resolveResult = resolve; rejectResult = reject; });
+    const jobId = `${accountId}:keys:${generation}:${revision}:${crypto.randomUUID()}`;
+    // Resolve the request separately: shared scheduler promises must never retain a key.
+    const completion = workTail.catch(() => {}).then(async () => {
+      let payload; let failure;
+      try {
+        const wait = Math.max(0, nextAccountAt - Date.now());
+        if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+        current();
+        if (account.status !== 'ready') fail('LOGIN_EXPIRED');
+        account.controller = controller; account.busy = true; account.busyKind = 'keys';
+        await publish(); current();
+        const initialToken = await readToken(accountId); current();
+        const initialRefresh = keyId ? null : await readRefreshToken(accountId); current();
+        const profile = await authedRequest(accountId, '/user/profile', 'GET', controller); current();
+        if (identityOf(profile, initialToken).id !== accountId) fail('IDENTITY_MISMATCH');
+        const profileToken = keyId ? null : await readToken(accountId); current();
+        const profileRefresh = keyId ? null : await readRefreshToken(accountId); current();
+        const path = keyId ? `/keys/${keyId}` : `/keys?page=${page}&page_size=${KEY_PAGE_SIZE}`;
+        const data = await authedRequest(accountId, path, 'GET', controller); current();
+        if (keyId) {
+          if (idOf(data?.id) !== keyId || idOf(data?.user_id) !== accountId
+            || typeof data.key !== 'string' || !/^[A-Za-z0-9_-]{16,4096}$/.test(data.key)) fail('BAD_RESPONSE');
+          payload = { ok: true, accountId, keyViewVersion: version, keyId, key: data.key };
+        } else {
+          const token = await readToken(accountId); current();
+          const refresh = await readRefreshToken(accountId); current();
+          payload = { ok: true, accountId, keyViewVersion: version, ...keyMetadata(data, accountId, page, [initialToken, initialRefresh, profileToken, profileRefresh, token, refresh]) };
+        }
+      } catch (error) {
+        failure = error;
+        if (accounts.get(accountId) === account && account.revision === revision && generation === stopGeneration
+          && (error.code === 'LOGIN_EXPIRED' || error.code === 'IDENTITY_MISMATCH')) {
+          account.status = error.code === 'LOGIN_EXPIRED' ? 'expired' : 'identity-mismatch';
+          account.dashboard = null; account.error = publicError(error);
+          await store(async () => {
+            current();
+            const keys = [tokenKey(accountId), refreshKey(accountId)];
+            await chrome.storage.local.remove(keys);
+            await chrome.storage.session.remove(keys);
+          });
+          await saveMetadata();
+        }
+      } finally {
+        if (accounts.get(accountId) === account && account.controller === controller) {
+          account.busy = false; account.busyKind = null; account.controller = null;
+        }
+        nextAccountAt = Date.now() + ACCOUNT_SPACING;
+        await publish();
+      }
+      if (failure) rejectResult(failure);
+      else {
+        try { current(); resolveResult(payload); }
+        catch (error) { rejectResult(error); }
+      }
+      payload = null;
+    });
+    jobs.set(jobId, completion);
+    workTail = completion.finally(() => {
+      jobs.delete(jobId);
+      if (!queue.running && queue.stopRequested && jobs.size === 0) {
+        queue.stopRequested = false;
+        void publish().catch(() => {});
+      }
+    }).catch((error) => { rejectResult(error); });
+    return result;
+  }
+
+  function hasNonBalanceJobs() {
+    return [...jobs.keys()].some((key) => key.split(':')[1] !== 'balance');
+  }
+
   async function startQueue(wait = false, rerun = false, source = 'manual', mode = 'automation') {
     if (queue.running) {
       if (mode === 'refresh' || queue.mode === 'refresh' && !rerun) fail('BUSY');
@@ -1287,7 +1620,8 @@ importScripts('insights.js');
       if (wait) await queueTask;
       return;
     }
-    if (jobs.size > 0) {
+    const startBehindBalances = mode === 'automation' && !queue.stopRequested && !hasNonBalanceJobs();
+    if (jobs.size > 0 && !startBehindBalances) {
       if (wait) { await workTail.catch(() => {}); return startQueue(true, rerun, source, mode); }
       if (rerun) {
         queueAgain = true;
@@ -1297,6 +1631,11 @@ importScripts('insights.js');
         return;
       }
       fail('BUSY');
+    }
+    if (mode !== 'refresh') {
+      if (source === 'manual' && !rerun) ticketRecheckPending = true;
+      recheckEmptyTickets();
+      if (![...accounts.values()].some(automationDue)) return;
     }
     const generation = stopGeneration;
     Object.assign(queue, { running: true, mode, stopRequested: false, currentAccountId: null,
@@ -1309,14 +1648,15 @@ importScripts('insights.js');
       try {
         while (repeat && generation === stopGeneration) {
           queueAgain = false;
-          const selected = [...accounts.values()].filter((account) => mode === 'refresh' || account.enabled || account.spinEnabled)
+          if (mode !== 'refresh') recheckEmptyTickets();
+          const selected = [...accounts.values()].filter((account) => mode === 'refresh' || automationDue(account))
             .map((account) => ({ account, revision: account.revision }));
           queue.total += selected.length;
           for (const { account, revision } of selected) {
             const accountId = account.accountId;
             if (generation !== stopGeneration) break;
             if (accounts.get(accountId) !== account || account.revision !== revision
-              || mode !== 'refresh' && !(account.enabled || account.spinEnabled)) { queue.skipped++; continue; }
+              || mode !== 'refresh' && !automationDue(account)) { queue.skipped++; continue; }
             queue.currentAccountId = accountId;
             await publish();
             if (generation !== stopGeneration) break;
@@ -1347,25 +1687,45 @@ importScripts('insights.js');
     if (wait) await task;
   }
 
-  async function runAutomation(force = false, source = 'automation') {
+  async function runAutomation(force = false, source = 'automation', recheckTickets = false) {
+    const generation = stopGeneration;
+    if (recheckTickets && (queue.running ? queue.mode === 'refresh' : hasNonBalanceJobs())) {
+      await chrome.alarms.create(TICKET_ALARM_NAME, { when: Date.now() + EVENT_COOLDOWN });
+      return;
+    }
     if (!force) {
       const now = Date.now();
       if (now - lastSourceWake < EVENT_COOLDOWN) {
-        if (queue.running) queueAgain = true;
+        if (queue.running && queue.mode !== 'refresh') {
+          queueAgain = true;
+          ticketRecheckPending ||= recheckTickets;
+        } else if (recheckTickets && [...accounts.values()].some((account) => account.spinEnabled)) {
+          await chrome.alarms.create(TICKET_ALARM_NAME, { when: lastSourceWake + EVENT_COOLDOWN });
+        }
         return;
       }
       lastSourceWake = now;
     }
+    if (recheckTickets) {
+      lastSourceWake = Date.now();
+      ticketRecheckPending = true;
+      await chrome.alarms.clear(TICKET_ALARM_NAME);
+    }
+    if (generation !== stopGeneration) return;
     await startQueue(false, true, source);
   }
 
   async function stopQueue() {
-    const active = queue.running || jobs.size > 0 || [...accounts.values()].some((account) => account.busy);
-    if (!active) return;
+    const active = queue.running || jobs.size > 0 || balanceTask !== null || [...accounts.values()].some((account) => account.busy);
     stopGeneration++;
-    queue.stopRequested = true;
-    queueAgain = false;
-    for (const account of accounts.values()) account.controller?.abort();
+    ticketRecheckPending = false;
+    balancesDirty = false;
+    if (active) {
+      queue.stopRequested = true;
+      queueAgain = false;
+      for (const account of accounts.values()) account.controller?.abort();
+    }
+    await chrome.alarms.clear(TICKET_ALARM_NAME);
     await publish();
   }
 
@@ -1379,9 +1739,17 @@ importScripts('insights.js');
     if (!trustedUI(sender)) fail('UNTRUSTED_SENDER');
     if (initializationFailed) fail('STORAGE_UNAVAILABLE');
     if (!message || typeof message.type !== 'string') fail('INVALID_MESSAGE');
+    await expirePending();
     const accountId = idOf(message.accountId);
     switch (message.type) {
       case 'state:get': await saveInsights(); await syncAlerts(); break;
+      case 'account:keys:list':
+        if (!accountId || typeof message.keyViewVersion !== 'string' || !Number.isSafeInteger(message.page)
+          || message.page < 1 || message.page > 10000) fail('INVALID_MESSAGE');
+        return readAccountKeys(accountId, message.keyViewVersion, message.page);
+      case 'account:key:reveal':
+        if (!accountId || typeof message.keyViewVersion !== 'string' || typeof message.keyId !== 'string' || !idOf(message.keyId)) fail('INVALID_MESSAGE');
+        return readAccountKeys(accountId, message.keyViewVersion, null, message.keyId);
       case 'alerts:configure': await configureAlerts(message); break;
       case 'dashboard:open': await chrome.tabs.create({ url: chrome.runtime.getURL('dashboard.html'), active: true }); break;
       case 'accounts:refresh': await startQueue(false, false, 'manual', 'refresh'); break;
@@ -1393,9 +1761,6 @@ importScripts('insights.js');
         if (typeof message.email !== 'string' || typeof message.password !== 'string') fail('INVALID_MESSAGE');
         await registerAccount(message.email, message.password, message.invite);
         break;
-      case 'account:manual':
-        if (typeof message.token !== 'string') fail('NO_TOKEN');
-        await manualAccount(message.token); break;
       case 'account:capture': await captureAccount(); break;
       case 'account:confirm':
         if (!accountId) fail('INVALID_MESSAGE');
@@ -1448,12 +1813,27 @@ importScripts('insights.js');
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message?.type === 'state:changed') return false;
     if (message?.type === 'register:progress') {
-      registerProgress = { code: message.code, at: Date.now(), hasSession: message.hasSession === true };
-      void publish();
+      void ready.then(async () => {
+        await expirePending();
+        if (!initializationFailed && pending?.mode === 'register' && connectionSender(sender)
+          && ['filled', 'submitted', 'success', 'no-session', 'captcha-timeout', 'no-submit', 'error'].includes(message.code)) {
+          registerProgress = { code: message.code, at: Date.now(), hasSession: message.hasSession === true };
+          await publish();
+        }
+      }).catch(() => {});
       return false;
     }
+    if (message?.type === 'site:capture-check') {
+      void ready.then(async () => {
+        if (initializationFailed) return sendResponse(null);
+        await expirePending();
+        sendResponse(connectionSender(sender) && !pending.accountId && !captureBusy && !confirmationBusy
+          ? { nonce: pending.nonce } : null);
+      }).catch(() => sendResponse(null));
+      return true;
+    }
     if (message?.type === 'site:token-detected' && typeof message.token === 'string') {
-      void autoDetectToken(message.token, message.refreshToken);
+      void ready.then(() => { if (!initializationFailed) return autoDetectToken(message, sender); }).catch(() => {});
       return false;
     }
     if (message?.type === 'login:autosubmit-check') {
@@ -1466,8 +1846,12 @@ importScripts('insights.js');
     return true;
   });
   chrome.alarms.onAlarm.addListener((alarm) => {
-    if (alarm.name === ALARM_NAME) void ready.then(() => {
-      if (!initializationFailed) return runAutomation(true, 'reset');
+    if (alarm.name === CAPTURE_ALARM_NAME) {
+      void ready.then(async () => { if (await expirePending()) await publish(); }).catch(() => {});
+    }
+    if (alarm.name === ALARM_NAME || alarm.name === TICKET_ALARM_NAME) void ready.then(() => {
+      if (!initializationFailed) return alarm.name === TICKET_ALARM_NAME
+        ? runAutomation(true, 'source', true) : runAutomation(true, 'reset');
     }).catch(() => {});
   });
   for (const event of [chrome.runtime.onInstalled, chrome.runtime.onStartup]) event.addListener(() => {
@@ -1478,10 +1862,15 @@ importScripts('insights.js');
   chrome.webRequest.onCompleted.addListener((details) => {
     try {
       const url = new URL(details.url);
-      if (details.initiator !== SITE_ORIGIN || details.tabId < 0 || details.statusCode < 200 || details.statusCode >= 300
-        || url.origin !== SITE_ORIGIN || !['/api/v1/lottery', '/api/v1/user/checkin'].includes(url.pathname)
-        || details.method && details.method !== 'GET') return;
-      void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source'); }).catch(() => {});
+      if (details.initiator !== SITE_ORIGIN || !Number.isInteger(details.tabId) || details.tabId < 0
+        || !Number.isInteger(details.statusCode) || details.statusCode < 200 || details.statusCode >= 300
+        || url.origin !== SITE_ORIGIN) return;
+      if (BALANCE_EVENTS.has(`${details.method} ${url.pathname}`)) {
+        void ready.then(() => { if (!initializationFailed) return refreshBalances(); }).catch(() => {});
+      }
+      if (['/api/v1/lottery', '/api/v1/user/checkin'].includes(url.pathname) && (!details.method || details.method === 'GET')) {
+        void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source', true); }).catch(() => {});
+      }
     } catch { /* Ignore malformed or non-source request metadata. */ }
   }, { urls: [SITE_ORIGIN + '/api/v1/*'] });
   chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -1496,13 +1885,10 @@ importScripts('insights.js');
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
     if (extensionLoginTabs.has(tabId) && tab?.url && !/^\/login(\/|$)/.test(new URL(tab.url).pathname)) extensionLoginTabs.delete(tabId);
     if (tabId < 0 || changeInfo.status !== 'complete' || !loginTab(tab)) return;
-    void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source'); }).catch(() => {});
+    void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source', true); }).catch(() => {});
   });
   for (const event of [chrome.tabs.onRemoved]) event.addListener((tabId) => {
     extensionLoginTabs.delete(tabId);
-    if (pending?.tabId === tabId) {
-      pending = null;
-      void store(() => chrome.storage.session.remove(PENDING_KEY)).then(publish).catch(() => {});
-    }
+    if (pending?.tabId === tabId) void clearPending().then(publish).catch(() => {});
   });
 })();

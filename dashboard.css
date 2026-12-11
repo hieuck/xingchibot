@@ -187,6 +187,18 @@ footer p {
   color: var(--muted);
   font-size: 12px;
 }
+.api-keys { min-width: 0; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.api-keys-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.api-keys-title { margin: 0; font-size: 14px; }
+.api-keys-note, .api-keys-feedback { margin-top: 8px; overflow-wrap: anywhere; }
+.api-keys-list { display: grid; gap: 10px; margin-top: 10px; }
+.api-key-row { display: grid; min-width: 0; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
+.api-key-name { overflow-wrap: anywhere; font-size: 13px; font-weight: 600; }
+.api-key-value { display: block; min-width: 0; max-width: 100%; max-height: 9em; overflow: auto; padding: 8px; border-radius: 6px; background: var(--subtle); overflow-wrap: anywhere; white-space: pre-wrap; user-select: all; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.api-key-actions, .api-keys-pager { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.api-key-actions .button { flex: 1; }
+.api-keys-pager { margin-top: 10px; }
+.api-keys-page { flex: 1; text-align: center; }
 .notice {
   padding: 12px 15px;
   border: 1px solid var(--line);
@@ -881,17 +893,12 @@ footer p {
   font-size: 12px;
   margin-top: 2px;
 }
-.pending-actions,
-.pending-manual {
+.pending-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   margin-top: 10px;
-}
-.pending-manual {
-  padding-top: 10px;
-  border-top: 1px solid var(--line);
 }
 .text-input {
   min-height: 42px;
@@ -907,8 +914,7 @@ footer p {
 .pending-label {
   flex: 1 1 220px;
 }
-.pending-actions .button,
-.pending-manual .button {
+.pending-actions .button {
   min-height: 42px;
 }
 

@@ -5,6 +5,7 @@ import vm from 'node:vm';
 
 const html = await readFile(new URL('../popup.html', import.meta.url), 'utf8');
 const source = await readFile(new URL('../popup.js', import.meta.url), 'utf8');
+const keySource = await readFile(new URL('../api-keys.js', import.meta.url), 'utf8').catch(() => '');
 
 class Element {
   constructor(tagName, attributes = {}, ownerDocument) {
@@ -24,9 +25,14 @@ class Element {
   }
   get id() { return this.attributes.id || ''; }
   set id(value) { this.attributes.id = value; }
+  get className() { return this.attributes.class || ''; }
+  set className(value) { this.attributes.class = String(value); }
+  get isConnected() { return this === this.ownerDocument || Boolean(this.parentNode?.isConnected); }
   get firstElementChild() { return this.children[0] || null; }
   get textContent() { return this.ownText + this.children.map((child) => child.textContent).join(''); }
-  set textContent(value) { this.ownText = String(value); this.children = []; }
+  set textContent(value) { for (const child of this.children) child.parentNode = null; this.ownText = String(value); this.children = []; }
+  append(...elements) { for (const element of elements) this.insertBefore(element, null); }
+  replaceChildren(...elements) { for (const child of this.children) child.parentNode = null; this.children = []; this.ownText = ''; this.append(...elements); }
   setAttribute(name, value) { this.attributes[name] = String(value); }
   getAttribute(name) { return this.attributes[name] ?? null; }
   addEventListener(type, listener) {
@@ -34,7 +40,9 @@ class Element {
     listeners.push(listener);
     this.listeners.set(type, listeners);
   }
+  removeEventListener(type, listener) { this.listeners.set(type, (this.listeners.get(type) || []).filter((entry) => entry !== listener)); }
   dispatch(type, fields = {}) {
+    if (type === 'click' && this.disabled) return;
     const event = { type, preventDefault() {}, ...fields };
     for (const listener of this.listeners.get(type) || []) listener(event);
   }
@@ -79,6 +87,8 @@ function documentFromHtml() {
   const document = new Element('document');
   document.ownerDocument = document;
   document.visibilityState = 'visible';
+  document.hasFocus = () => true;
+  document.createElement = (tagName) => new Element(tagName, {}, document);
   const stack = [document];
   for (const token of html.match(/<!--[\s\S]*?-->|<![^>]*>|<[^>]+>|[^<]+/g) || []) {
     if (token.startsWith('<!')) continue;
@@ -122,6 +132,7 @@ function popup({ initial = baseState(), handle } = {}) {
   const chrome = {
     runtime: {
       id: 'popup-test-extension',
+      getManifest() { return { version: '0.0.0' }; },
       async sendMessage(message) {
         messages.push(structuredClone(message));
         return handle ? handle(message, initial) : { ok: true, state: initial };
@@ -142,12 +153,15 @@ function popup({ initial = baseState(), handle } = {}) {
     },
   };
   const console = new Proxy({}, { get() { return () => { throw new Error('Popup must not log credential-bearing data'); }; } });
-  const context = vm.createContext({ document, window, navigator: { onLine: true }, chrome, console, Intl, Date: Clock });
+  const timers = new Map(); let timerId = 0; const copies = [];
+  const context = vm.createContext({ document, window, navigator: { onLine: true, clipboard: { writeText(value) { copies.push(value); return Promise.resolve(); } } }, chrome, console, Intl, Date: Clock,
+    setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { at: now + delay, fn }); return id; }, clearTimeout(id) { timers.delete(id); } });
+  vm.runInContext(keySource, context, { filename: 'api-keys.js' });
   vm.runInContext(source, context, { filename: 'popup.js' });
   return {
-    document, window, messages,
+    document, window, messages, copies,
     el: (id) => document.getElementById(id),
-    advance(ms) { now += ms; },
+    advance(ms) { now += ms; for (const [id, timer] of [...timers]) if (timer.at <= now) { timers.delete(id); timer.fn(); } },
     publish(state) { for (const listener of runtimeListeners) listener({ type: 'state:changed', state }, { id: chrome.runtime.id }); },
   };
 }
@@ -193,86 +207,120 @@ test('failed initialization shows reconnect; retry reads state without waking au
   assert.equal(app.el('connection-error').hidden, true);
 });
 
-test('manual token is cleared before verification and account waits for ID/label confirmation', async () => {
-  // Catches accidental credential persistence/display and bypassing the confirmation boundary.
+test('normal add and capture wait for explicit confirmation before waking automation', async () => {
   const verification = deferred();
-  const app = popup({ handle: (message) => message.type === 'account:manual' ? verification.promise : { ok: true, state: baseState() } });
+  const pending = { tabId: 17, accountId: null, status: 'awaiting-capture' };
+  const app = popup({ handle: (message) => {
+    if (message.type === 'account:add') return { ok: true, state: { ...baseState(), pending } };
+    if (message.type === 'account:capture') return verification.promise;
+    return { ok: true, state: baseState() };
+  } });
   await flush();
-  const input = app.el('manual-token');
-  assert.ok(input, 'Manual access-token input is available');
-  assert.equal(input.getAttribute('type'), 'password');
-  assert.equal(app.el('manual-token-label')?.getAttribute('for'), 'manual-token');
-  input.value = '  session-token-for-test  ';
-  app.el('manual-form').dispatch('submit');
-  assert.equal(input.value, '');
-  assert.deepEqual(app.messages.at(-1), { type: 'account:manual', token: 'session-token-for-test' });
-  assert.equal(app.el('manual-submit').disabled, true);
+  assert.equal(Boolean(app.el('manual-token')), false);
+  assert.equal(Boolean(app.el('manual-form')), false);
+  assert.equal(app.el('capture-account').hidden, true);
+  app.el('add-account').dispatch('click');
+  await flush();
+  assert.equal(app.el('capture-account').hidden, false);
+  app.el('capture-account').dispatch('click');
+  assert.equal(app.el('capture-account').disabled, true);
   assert.equal(app.messages.some(({ type }) => type === 'account:confirm'), false);
-  assert.equal(app.document.textContent.includes('session-token-for-test'), false);
-  const candidateState = { ...baseState(), pending: { tabId: null, accountId: '42', identity: { id: '42', username: 'Verified person', email: 'person@example.test' }, status: 'awaiting-confirmation' } };
+  const candidateState = { ...baseState(), pending: { ...pending, accountId: '42', identity: { id: '42', username: 'Verified person', email: 'person@example.test' }, status: 'awaiting-confirmation' } };
   verification.resolve({ ok: true, state: candidateState });
   await flush();
   assert.equal(app.el('candidate-panel').hidden, false);
-  assert.equal(app.el('accounts').children.length, 0, 'Verified candidates must not enter the account list before confirmation');
+  assert.equal(app.el('accounts').children.length, 0);
   assert.equal(app.el('candidate-id').textContent, '42');
   assert.equal(app.el('candidate-label').value, 'Verified person');
   assert.equal(app.document.activeElement, app.el('candidate-title'));
-  assert.equal(app.messages.some(({ type }) => type === 'account:confirm'), false);
-  app.el('candidate-label').value = 'My manual account';
+  assert.equal(app.messages.some(({ type }) => type === 'automation:wake'), false);
+  app.el('candidate-label').value = 'My account';
   app.el('candidate-form').dispatch('submit');
   await flush();
-  assert.deepEqual(app.messages.find(({ type }) => type === 'account:confirm'), { type: 'account:confirm', accountId: '42', label: 'My manual account' });
-  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 1, 'confirm wakes once (no init wake)');
-  assert.equal(input.value, '');
+  assert.deepEqual(app.messages.find(({ type }) => type === 'account:confirm'), { type: 'account:confirm', accountId: '42', label: 'My account' });
+  assert.equal(app.messages.filter(({ type }) => type === 'automation:wake').length, 1);
 });
 
 for (const failure of [
   { name: 'worker error', result: { ok: false, error: { code: 'NO_TOKEN', message: 'session-secret-in-error' } } },
   { name: 'transport error', error: new Error('session-secret-in-error') },
 ]) {
-  test(`manual ${failure.name} clears the input and never displays raw error details`, async () => {
+  test(`capture ${failure.name} never displays raw error details`, async () => {
     const verification = deferred();
-    const app = popup({ handle: (message) => message.type === 'account:manual' ? verification.promise : { ok: true, state: baseState() } });
+    const initial = { ...baseState(), pending: { tabId: 17, accountId: null, status: 'awaiting-capture' } };
+    const app = popup({ initial, handle: (message) => message.type === 'account:capture' ? verification.promise : { ok: true, state: initial } });
     await flush();
-    assert.ok(app.el('manual-token'), 'Manual access-token input is available');
-    app.el('manual-token').value = 'session-secret-in-error';
-    app.el('manual-form').dispatch('submit');
-    assert.equal(app.el('manual-token').value, '');
+    app.el('capture-account').dispatch('click');
     if (failure.error) verification.reject(failure.error);
     else verification.resolve(failure.result);
     await flush();
     assert.equal(app.el('feedback').dataset.tone, 'error');
     assert.equal(app.document.textContent.includes('session-secret-in-error'), false);
-    assert.equal(app.el('manual-token').value, '');
-    assert.equal(app.el('manual-submit').disabled, false);
+    assert.equal(app.el('capture-account').disabled, false);
   });
 }
 
-test('blank manual token is rejected locally without sending credentials', async () => {
-  const app = popup();
+test('a pending account without a linked tab offers add instead of recapture', async () => {
+  const initial = { ...baseState(), pending: { tabId: null, accountId: '42', identity: { id: '42' }, status: 'awaiting-confirmation' } };
+  const app = popup({ initial });
   await flush();
-  assert.ok(app.el('manual-token'), 'Manual access-token input is available');
-  app.el('manual-token').value = '  ';
-  app.el('manual-form').dispatch('submit');
+  assert.equal(app.el('capture-account').hidden, true);
+  assert.equal(app.el('capture-account').disabled, true);
+  assert.equal(app.el('add-account').disabled, false);
+  app.el('add-account').dispatch('click');
   await flush();
-  assert.equal(app.messages.some(({ type }) => type === 'account:manual'), false);
-  assert.equal(app.el('manual-token').value, '');
-  assert.equal(app.el('manual-token').validityReported, true);
-  assert.ok(app.el('manual-token').validationMessage);
+  assert.equal(app.messages.some(({ type }) => type === 'account:add'), true);
+  assert.equal(app.messages.some(({ type }) => type === 'account:capture'), false);
 });
 
-test('manual submit cannot replace a candidate while its verification is in flight', async () => {
-  const verification = deferred();
-  const app = popup({ handle: (message) => message.type === 'account:manual' ? verification.promise : { ok: true, state: baseState() } });
+test('expired connection hides confirmation and exposes recovery once until a new attempt', async () => {
+  const candidate = { tabId: 17, accountId: '42', identity: { id: '42' }, status: 'awaiting-confirmation' };
+  const expired = { ...baseState(), connectionError: { code: 'CAPTURE_EXPIRED', message: 'untrusted-raw-message' } };
+  const app = popup({ initial: { ...baseState(), pending: candidate }, handle: (message) => {
+    if (message.type === 'account:add') return { ok: true, state: { ...baseState(), connectionError: null, pending: { tabId: 18, status: 'awaiting-capture' } } };
+    return { ok: true, state: { ...baseState(), pending: candidate } };
+  } });
   await flush();
-  assert.ok(app.el('manual-token'), 'Manual access-token input is available');
-  app.el('manual-token').value = 'first-test-token';
-  app.el('manual-form').dispatch('submit');
-  app.el('manual-token').value = 'second-test-token';
-  app.el('manual-form').dispatch('submit');
-  assert.equal(app.el('manual-token').value, '');
-  assert.equal(app.messages.filter(({ type }) => type === 'account:manual').length, 1);
-  verification.resolve({ ok: true, state: baseState() });
+  app.publish(expired);
+  assert.equal(app.el('candidate-panel').hidden, true);
+  assert.equal(app.el('capture-account').hidden, true);
+  assert.equal(app.el('feedback').hidden, false);
+  assert.equal(app.el('feedback').dataset.tone, 'error');
+  assert.match(app.el('feedback').textContent, /Thêm tài khoản|Đăng nhập lại/);
+  assert.doesNotMatch(app.el('feedback').textContent, /untrusted-raw-message/);
+  app.el('candidate-form').dispatch('submit');
+  assert.equal(app.messages.some(({ type }) => type === 'account:confirm'), false);
+  app.el('add-account').dispatch('click');
+  await flush();
+  assert.equal(app.el('capture-account').hidden, false);
+  assert.equal(app.el('feedback').dataset.tone, 'success');
+  app.publish({ ...baseState(), connectionError: null });
+  app.publish(expired);
+  assert.equal(app.el('feedback').dataset.tone, 'error');
+});
+
+test('repeated expiry state never replaces a later action error', async () => {
+  const expired = { ...baseState(), connectionError: { code: 'CAPTURE_EXPIRED' } };
+  const app = popup({ initial: expired, handle: (message) => message.type === 'dashboard:open'
+    ? { ok: false, error: { code: 'TIMEOUT' }, state: expired } : { ok: true, state: expired } });
+  await flush();
+  app.el('open-dashboard').dispatch('click');
+  await flush();
+  const actionError = app.el('feedback').textContent;
+  assert.match(actionError, /phản hồi quá lâu/);
+  app.publish(expired);
+  assert.equal(app.el('feedback').textContent, actionError);
+});
+
+test('capture submissions coalesce while verification is in flight', async () => {
+  const verification = deferred();
+  const initial = { ...baseState(), pending: { tabId: 17, status: 'awaiting-capture' } };
+  const app = popup({ initial, handle: (message) => message.type === 'account:capture' ? verification.promise : { ok: true, state: initial } });
+  await flush();
+  app.el('capture-account').dispatch('click');
+  app.el('capture-account').dispatch('click');
+  assert.equal(app.messages.filter(({ type }) => type === 'account:capture').length, 1);
+  verification.resolve({ ok: true, state: initial });
   await flush();
 });
 
@@ -359,14 +407,33 @@ test('automation controls preserve account-specific messages and queue advances 
   assert.equal(app.el('stop-queue').disabled, false);
 });
 
-test('popup opens the aggregate dashboard without a follow-up automation wake and explains durable login', async () => {
+test('balance-only reads keep Start All clickable while Stop and account locks stay available', async () => {
+  const initial = baseState([readyAccount({ busy: true, busyKind: 'balance' })]);
+  const app = popup({ initial });
+  await flush();
+  assert.equal(app.el('start-all').disabled, false, 'A passive balance read must not block explicit automation');
+  assert.equal(app.el('stop-queue').disabled, false);
+  assert.equal(app.el('accounts').children[0].querySelector('.refresh-account').disabled, true);
+  assert.match(app.el('queue-status').textContent, /số dư/);
+  app.el('start-all').dispatch('click');
+  await flush();
+  assert.equal(app.messages.filter(({ type }) => type === 'queue:start').length, 1);
+  for (const busyKind of ['automation', 'refresh', 'checkin', undefined]) {
+    app.publish(baseState([readyAccount({ busy: true, busyKind })]));
+    assert.equal(app.el('start-all').disabled, true, `Keep the lock for ${busyKind || 'unknown'} work`);
+  }
+  app.publish({ ...initial, queue: { running: false, stopping: true } });
+  assert.equal(app.el('start-all').disabled, true, 'Do not restart while Stop is pending');
+  app.publish({ ...initial, queue: { running: true, mode: 'automation' } });
+  assert.equal(app.el('start-all').disabled, true, 'Do not start another queue while one is reserved');
+});
+
+test('popup opens the aggregate dashboard without a follow-up automation wake', async () => {
   const app = popup(); await flush();
   assert.ok(app.el('open-dashboard'), 'The dashboard must be discoverable from the popup');
   app.messages.length = 0;
   app.el('open-dashboard').dispatch('click'); await flush();
   assert.deepEqual(app.messages.map((message) => message.type), ['dashboard:open']);
-  assert.doesNotMatch(html, /Token chỉ được giữ trong phiên tiện ích|Sau khi đóng Chrome hoặc tải lại tiện ích, bạn cần kết nối lại/);
-  assert.match(html, /Token được lưu trong kho riêng của tiện ích/);
 });
 
 test('switch account sends account:switch for the clicked account', async () => {
@@ -426,6 +493,45 @@ test('switch button labels and actions follow the account login state', async ()
     assert.equal(app.messages.some((m) => m.type === 'account:switch'), false, `${status}: không được account:switch`);
   }
 });
+
+const UI_API_KEY = 'synthetic_ui_key_abcdefghijklmnopqrstuvwxyz';
+const keyAccount = () => readyAccount({ keyViewVersion: 'worker-a:7:0' });
+const keyHandle = (message, current) => message.type === 'account:keys:list'
+  ? { ok: true, accountId: '42', keyViewVersion: 'worker-a:7:0', items: [{ id: '11', name: 'Ứng dụng A', status: 'active' }], page: 1, pages: 1, total: 1 }
+  : message.type === 'account:key:reveal' ? { ok: true, accountId: '42', keyViewVersion: 'worker-a:7:0', keyId: '11', key: UI_API_KEY }
+    : { ok: true, state: current };
+
+test('API key popup shows and copies only after explicit clicks and keeps the original deadline through balance broadcasts', async () => {
+  const initial = baseState([keyAccount()]); const app = popup({ initial, handle: keyHandle }); await flush();
+  assert.deepEqual(app.messages.map((message) => message.type), ['state:get']);
+  const widget = app.el('accounts').querySelector('.api-keys'); assert.ok(widget, 'popup account exposes the real API key widget');
+  widget.querySelector('.api-keys-load').dispatch('click'); await flush();
+  assert.equal(app.document.textContent.includes(UI_API_KEY), false);
+  widget.querySelector('.api-key-show').dispatch('click'); await flush();
+  assert.equal(widget.querySelector('.api-key-value').textContent, UI_API_KEY);
+  widget.querySelector('.api-key-copy').dispatch('click'); assert.deepEqual(app.copies, [UI_API_KEY]);
+  app.advance(20000);
+  app.publish(baseState([{ ...keyAccount(), busy: true, busyKind: 'keys' }]));
+  assert.equal(app.el('accounts').querySelector('.api-keys'), widget);
+  assert.equal(widget.querySelector('.api-key-value').textContent, UI_API_KEY);
+  app.advance(10000); assert.equal(app.document.textContent.includes(UI_API_KEY), false);
+  assert.equal(app.messages.some((message) => message.type === 'automation:wake'), false);
+});
+for (const action of ['collapse', 'remove', 'version', 'stop', 'blur']) {
+  test(`API key popup ${action} invalidates a reply before it can reveal`, async () => {
+    const gate = deferred(); const initial = baseState([keyAccount()]);
+    const app = popup({ initial, handle: (message) => message.type === 'account:key:reveal' ? gate.promise : keyHandle(message, initial) }); await flush();
+    const widget = app.el('accounts').querySelector('.api-keys'); assert.ok(widget);
+    widget.querySelector('.api-keys-load').dispatch('click'); await flush(); widget.querySelector('.api-key-show').dispatch('click');
+    if (action === 'collapse') app.el('accounts').querySelector('.account-toggle').dispatch('click');
+    else if (action === 'remove') app.publish(baseState());
+    else if (action === 'version') app.publish(baseState([keyAccount()].map((account) => ({ ...account, keyViewVersion: 'worker-b:7:0' }))));
+    else if (action === 'blur') app.window.dispatch('blur');
+    else { app.publish({ ...initial, queue: { running: true } }); app.el('stop-queue').dispatch('click'); }
+    gate.resolve(keyHandle({ type: 'account:key:reveal' }, initial)); await flush();
+    assert.equal(app.document.textContent.includes(UI_API_KEY), false); assert.equal(widget.textContent.includes(UI_API_KEY), false);
+  });
+}
 
 test('switch button returns to Chuyển tài khoản once the account reconnects', async () => {
   const app = popup({ initial: baseState([readyAccount({ accountId: '42', status: 'expired' })]) });

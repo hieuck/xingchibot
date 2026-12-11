@@ -6,13 +6,14 @@
     <meta name="color-scheme" content="light dark">
     <title>Xingchi · Tài khoản</title>
     <link rel="stylesheet" href="popup.css">
+    <script src="api-keys.js" defer></script>
     <script src="popup.js" defer></script>
   </head>
   <body>
     <header class="app-header">
       <div class="brand-mark" aria-hidden="true">X</div>
       <div>
-        <h1>Xingchi</h1>
+        <h1>Xingchi <span id="app-version" class="app-version"></span></h1>
         <p class="muted">Tài khoản, điểm danh & spin</p>
       </div>
       <span id="account-count" class="count">— tài khoản</span>
@@ -45,15 +46,6 @@
           <p id="register-status" class="hint" role="status" aria-live="polite" hidden></p>
           <p class="hint">Script điền sẵn email/mật khẩu rồi chờ bạn giải CAPTCHA (Turnstile) và tự bấm Đăng ký. Mật khẩu chỉ đi qua bộ nhớ tiện ích, không lưu. Nếu trang đòi xác minh email, hoàn tất rồi đăng nhập và dùng "Thêm tài khoản" như bình thường.</p>
         </details>
-        <details class="manual-entry">
-          <summary>Thêm bằng access token</summary>
-          <form id="manual-form" autocomplete="off">
-            <label id="manual-token-label" for="manual-token">Access token phiên Xingchi</label>
-            <input id="manual-token" name="access-token" type="password" autocomplete="off" autocapitalize="none" spellcheck="false" aria-describedby="manual-token-hint" required disabled>
-            <p id="manual-token-hint" class="hint">Chỉ dán access token của phiên đăng nhập, không nhập mật khẩu. Token được lưu trong kho riêng của tiện ích để giữ kết nối sau khi khởi động lại Chrome. ID được máy chủ xác minh; kiểm tra ID trước khi xác nhận thêm.</p>
-            <button id="manual-submit" class="button full-width" type="submit" disabled>Xác minh token</button>
-          </form>
-        </details>
       </section>
 
       <section id="candidate-panel" class="candidate-panel" aria-labelledby="candidate-title" hidden>
@@ -69,7 +61,7 @@
           <p id="label-hint" class="hint">Tên giúp phân biệt tài khoản; ID đã xác minh là danh tính được liên kết.</p>
           <button id="confirm-account" class="button primary full-width" type="submit">Xác nhận thêm tài khoản</button>
         </form>
-        <p class="hint">Tài khoản mới chưa bật tự điểm danh hoặc spin. Muốn đổi tài khoản, đăng nhập lại rồi xác minh lần nữa.</p>
+        <p class="hint">Tài khoản mới bật cả tự điểm danh và spin, bắt đầu chạy sau khi bạn xác nhận. Kết nối lại giữ lựa chọn bật/tắt trước đó. Muốn đổi tài khoản, đăng nhập lại rồi xác minh lần nữa.</p>
       </section>
 
       <section aria-labelledby="accounts-title">
@@ -171,6 +163,7 @@
             <p class="spin-recovery-note hint">Kiểm tra lịch sử quay trên Xingchi trước. Tiếp tục spin sẽ xóa dấu kết quả chưa rõ, đọc lại trạng thái và tự quay bằng vé sẵn có.</p>
             <button class="resume-spin button" type="button">Tiếp tục spin</button>
           </div>
+          <div class="account-api-keys"></div>
           <div class="account-actions">
             <button class="refresh-account button" type="button">Làm mới</button>
             <button class="run-checkin button" type="button">Kiểm tra & điểm danh</button>

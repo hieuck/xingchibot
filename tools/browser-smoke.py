@@ -39,7 +39,7 @@ fixture = r"""() => {
     if (path === '/user/profile') data = {id,username:`Synthetic ${id}`,email:`qa-${id}@example.invalid`,balance:id===3101?10:25};
     else if (path === '/user/checkin') data = {enabled:true,claimed_today:true,total_count:3,total_amount:900};
     else if (path === '/usage/stats?period=today') data = {total_requests:4,total_tokens:90,total_cost:0.2,actual_cost:id===3101?0.1:0.3};
-    else if (path === '/lottery') data = {enabled:true,available_tickets:2,available_blind_boxes:1,daily_limit:10,draws_today:3,remaining_today:7};
+    else if (path === '/lottery') data = {enabled:true,available_tickets:0,available_blind_boxes:1,daily_limit:10,draws_today:3,remaining_today:7};
     else if (path === '/lottery/blind-box') data = {enabled:true,available:1};
     else if (path === '/user/dedicated-balance') data = {enabled:true,balance:8};
     else if (path === '/user/welfare') data = {rebate:{enabled:true,rebated:300}};
@@ -72,6 +72,7 @@ with sync_playwright() as pw:
             args=[f'--disable-extensions-except={root}',f'--load-extension={root}',
                   '--host-resolver-rules=MAP xingchiapi.com ~NOTFOUND', '--no-first-run'],
         )
+        context.route('https://xingchiapi.com/**', lambda route: route.fulfill(status=200, content_type='text/html', body='<html><body>Trang đăng nhập tổng hợp cho QA</body></html>'))
         context.on('page', lambda page: page.on('pageerror', lambda error: errors.append(str(error))))
         worker = context.service_workers[0] if context.service_workers else context.wait_for_event('serviceworker')
         worker.evaluate(fixture)
@@ -85,18 +86,21 @@ with sync_playwright() as pw:
         popup.goto(f'chrome-extension://{extension_id}/popup.html')
         expect(popup.locator('#open-dashboard')).to_be_enabled()
         check('fresh profile is empty', len(state(popup)['accounts']) == 0)
-        popup.locator('.manual-entry summary').click()
         labels = ['Nhóm A <img src=x onerror=alert(1)>', 'Nhóm B']
         for index, account_id in enumerate([3101, 3102]):
-            popup.locator('#manual-token').fill(f'synthetic-browser-{account_id}')
-            popup.locator('#manual-submit').click()
-            expect(popup.locator('#candidate-id')).to_have_text(str(account_id))
-            check(f'manual credential input cleared for {account_id}', popup.locator('#manual-token').input_value() == '')
+            with context.expect_page() as login_opened:
+                popup.locator('#add-account').click()
+            login = login_opened.value
+            login.wait_for_load_state()
+            expect(popup.locator('#add-account')).to_be_enabled()
+            login.evaluate('(token) => { localStorage.setItem("auth_token", token); localStorage.setItem("refresh_token", token + "-refresh"); }', f'synthetic-browser-{account_id}')
+            expect(popup.locator('#candidate-id')).to_have_text(str(account_id), timeout=10000)
+            check(f'login session waits for confirmation for {account_id}', len(state(popup)['accounts']) == index)
             popup.locator('#candidate-label').fill(labels[index])
             popup.locator('#confirm-account').click()
             expect(popup.locator('#accounts > li')).to_have_count(index + 1)
             expect(popup.locator('#open-dashboard')).to_be_enabled()
-        check('new accounts default to no automatic mutations', all(not a['enabled'] and not a['spinEnabled'] for a in state(popup)['accounts']))
+        check('new accounts default to automatic checkin and spin enabled', all(a['enabled'] and a['spinEnabled'] for a in state(popup)['accounts']))
         with context.expect_page() as opened:
             popup.locator('#open-dashboard').click()
         dashboard = opened.value

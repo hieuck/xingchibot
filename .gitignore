@@ -4,3 +4,9 @@ node_modules/
 *.log
 .env
 .env.*
+
+# Local audit/capture artifacts and Windows permission recovery data.
+.superpowers/
+.dsh-permission-recovery/
+LIVE-RECON-*.md
+research/FEATURE-MAP-*.md

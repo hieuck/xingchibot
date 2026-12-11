@@ -1,0 +1,12 @@
+# Cập nhật số dư theo sự kiện
+
+Người dùng yêu cầu số dư cập nhật ngay khi thay đổi và đã chọn **event-driven** trong câu hỏi về phạm vi ngày 11/12/2026. Không thêm kiểm tra định kỳ. Phương án polling khi mở giao diện hoặc chạy nền đã được nêu nhưng không được chọn.
+
+- Sau mỗi POST điểm danh, spin hoặc mở hộp quà của bot, đọc lại `/user/profile` ngay trong khóa công việc hiện có và phát số dư mới; không cộng thưởng phỏng đoán. Phản hồi POST chưa rõ vẫn giữ intent và không gửi lại chỉ vì cập nhật số dư thất bại.
+- Khi Chrome quan sát request website thành công phù hợp (`GET /user/profile`, `GET /auth/me` hoặc POST điểm danh/quay/mở hộp/đổi mã/chuyển quota), chỉ dùng metadata URL/method/origin/initiator/tab/status để yêu cầu đọc số dư. Không đọc request header/body, không nhận token website ngoài luồng kết nối đã chọn. Không theo dõi usage/order GET hoặc payment verify/resolve POST: chúng được website gọi lặp cả khi đơn còn chờ; HTTP 2xx chưa xác nhận đã cộng số dư. Website gọi `refreshUser → GET /auth/me` sau khi thanh toán số dư thành công, nên dùng sự kiện này. Website cũng tự đọc `/auth/me` mỗi 60 giây trong asset đã lưu; mỗi tín hiệu đó có thể gây đọc lại số dư khi website đang mở, nhưng extension không tự tạo timer/lịch polling.
+- Không suy ra ID tài khoản từ tab website dùng chung. Với sự kiện không biết ID, đọc profile của các tài khoản đã lưu đang kết nối bằng credential riêng, xác minh ID trước khi cập nhật. Gộp sự kiện dồn; sự kiện đến khi đang đọc phải có lượt đọc tiếp để không mất thay đổi.
+- Luồng đọc số dư riêng dùng scheduler/revision/stop guard hiện có; chỉ GET profile (có thể gia hạn phiên theo cơ chế cũ). Không chạy checkin/spin, không đổi checkpoint/usage, không ghi đè kết quả hoặc lỗi thao tác chưa rõ bằng một kết quả đọc số dư.
+- Số dư hợp lệ được lưu bền và broadcast tới popup/dashboard. Thiếu/sai kiểu vẫn là chưa biết, 0 giữ đúng. Lỗi GET thường giữ số dư cũ và báo dữ liệu chưa đầy đủ; hết phiên/sai danh tính phải vô hiệu hóa đúng phiên đó.
+- Mở/focus giao diện và reload tiếp tục đọc cache. Không thêm quyền, dependency, server hay lịch polling. Thay đổi từ thiết bị/ứng dụng khác không phát sự kiện tới Chrome sẽ chỉ được thấy ở sự kiện tiếp theo hoặc khi người dùng Làm mới; chưa có bằng chứng nguồn push số dư tức thời.
+
+Triển khai trên worker và regression worker; giao diện tiếp tục dùng public shape `dashboard.profile.balance`. Mục tiêu phát hành 0.5.8 sau test, review độc lập và xác minh ZIP. Không commit/push hoặc dùng tài khoản/API production.

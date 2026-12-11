@@ -114,6 +114,8 @@
     SPIN_UNKNOWN: "Chưa xác định được điều kiện spin",
   };
   const errorLabels = {
+    CAPTURE_EXPIRED: "Bước thêm/kết nối đã hết hạn. Bấm Thêm tài khoản hoặc Đăng nhập lại để bắt đầu lại.",
+    NO_PENDING_TAB: "Bấm Thêm tài khoản để mở lại trang đăng nhập và xác minh.",
     STORAGE_UNAVAILABLE: "Kho dữ liệu chưa sẵn sàng. Thử tải lại.",
     REQUEST_FAILED:
       "Chưa kết nối được nguồn. Kiểm tra trạng thái trước khi thử lại.",
@@ -155,6 +157,8 @@
   let readInFlight = null;
   let settingsDirty = false;
   let settingsSaving = false;
+  let connectionErrorCode = null;
+  let connectionNoticeVisible = false;
 
   const finite = (value) => typeof value === "number" && Number.isFinite(value);
   const formatCount = (value) =>
@@ -206,12 +210,40 @@
       : "Thao tác chưa hoàn tất. Kiểm tra trạng thái trước khi thử lại.";
   };
   const showFeedback = (message, tone = "info") => {
+    connectionNoticeVisible = false;
     ui.feedback.textContent = message;
     ui.feedback.dataset.tone = tone;
     ui.feedback.hidden = !message;
   };
+  function acceptConnectionError(next) {
+    const code = next.connectionError?.code === "CAPTURE_EXPIRED" ? "CAPTURE_EXPIRED" : null;
+    if (code === connectionErrorCode) return;
+    connectionErrorCode = code;
+    if (!code) {
+      if (connectionNoticeVisible) showFeedback("");
+    } else if (pendingActions.size === 0 && (ui.feedback.hidden || ui.feedback.dataset.tone !== "error")) {
+      showFeedback(errorLabels[code], "error");
+      connectionNoticeVisible = true;
+    }
+  }
 
   let pendingLabelDraft = "";
+  const keyViews = { main: new Map(), manage: new Map() };
+
+  function syncKeyViews(views, accounts) {
+    const ids = new Set(accounts.map((account) => account.accountId));
+    for (const [id, widget] of views) {
+      if (ids.has(id)) continue;
+      widget.dispose();
+      views.delete(id);
+    }
+  }
+
+  function hideKeyViews(accountId = null) {
+    for (const views of Object.values(keyViews)) {
+      for (const [id, widget] of views) if (accountId === null || id === accountId) widget.hide();
+    }
+  }
 
   function openManage() {
     if (ui.managePanel.hidden) {
@@ -221,6 +253,7 @@
   }
 
   function closeManage() {
+    for (const widget of keyViews.manage.values()) widget.hide();
     ui.managePanel.hidden = true;
   }
 
@@ -299,34 +332,37 @@
     }
     const awaitingCapture =
       !pending.accountId || pending.status === "awaiting-capture";
+    const canCapture = Number.isInteger(pending.tabId);
+    const existing = state.accounts.some((account) => account.accountId === pending.accountId);
     const build = (container) => {
       container.replaceChildren();
       const title = element(
         "p",
         "pending-title",
-        awaitingCapture ? "Đăng nhập rồi xác minh" : "Xác nhận tài khoản mới",
+        awaitingCapture ? "Đăng nhập rồi xác minh" : existing ? "Xác nhận kết nối lại" : "Xác nhận tài khoản mới",
       );
       const identity = element("p", "pending-identity", "");
       if (!awaitingCapture) {
         const id = pending.identity || {};
         identity.textContent = `ID: ${pending.accountId} · ${id.email || id.username || "Chưa có email"}`;
       } else {
-        identity.textContent =
-          "Đã mở trang đăng nhập Xingchi. Đăng nhập xong trên trang đó, rồi bấm Xác minh bên dưới.";
+        identity.textContent = canCapture
+          ? "Đã mở trang đăng nhập Xingchi. Đăng nhập xong trên trang đó, rồi bấm Xác minh bên dưới."
+          : "Bấm Thêm tài khoản để mở trang đăng nhập và xác minh phiên mới.";
       }
       const row = element("div", "pending-actions");
       const capture = element(
         "button",
         "button primary",
-        awaitingCapture ? "Xác minh đăng nhập" : "Xác minh lại",
+        canCapture ? awaitingCapture ? "Xác minh đăng nhập" : "Xác minh lại" : "Thêm tài khoản",
       );
       capture.type = "button";
-      capture.disabled = !connected || pendingActions.has("global");
+      capture.disabled = !connected || pendingActions.size > 0;
       capture.addEventListener("click", () => {
         void perform(
-          "account:capture",
+          canCapture ? "account:capture" : "account:add",
           {},
-          "Đã xác minh. Kiểm tra ID và email trước khi xác nhận thêm.",
+          canCapture ? "Đã xác minh. Kiểm tra ID và email trước khi xác nhận thêm." : "Đã mở trang đăng nhập Xingchi. Đăng nhập rồi quay lại xác minh.",
         );
       });
       row.append(capture);
@@ -336,21 +372,21 @@
         label.placeholder = "Tên gợi nhớ cho tài khoản";
         label.maxLength = 80;
         label.value = pendingLabelDraft;
-        label.disabled = !connected || pendingActions.has("global");
+        label.disabled = !connected || pendingActions.size > 0;
         label.addEventListener("input", () => {
           pendingLabelDraft = label.value;
         });
         const confirm = element(
           "button",
           "button primary",
-          "Xác nhận thêm tài khoản",
+          existing ? "Xác nhận kết nối lại tài khoản" : "Xác nhận thêm tài khoản",
         );
         confirm.type = "button";
         confirm.disabled =
-          !connected || pendingActions.has("global") || !label.value.trim();
+          !connected || pendingActions.size > 0 || !label.value.trim();
         label.addEventListener("input", () => {
           confirm.disabled =
-            !connected || pendingActions.has("global") || !label.value.trim();
+            !connected || pendingActions.size > 0 || !label.value.trim();
         });
         confirm.addEventListener("click", () => {
           const labelValue = label.value.trim();
@@ -362,42 +398,14 @@
           void perform(
             "account:confirm",
             { accountId: pending.accountId, label: labelValue },
-            "Đã kết nối tài khoản. Kiểm tra lựa chọn điểm danh và spin trước khi chạy.",
+            "Đã kết nối tài khoản và bắt đầu kiểm tra theo lựa chọn điểm danh, spin đã lưu.",
           );
         });
         row.append(label, confirm);
       }
-      const manualRow = element("div", "pending-manual");
-      const manualInput = element("input", "text-input");
-      manualInput.type = "password";
-      manualInput.placeholder = "Dán access token (không phải mật khẩu)";
-      manualInput.autocomplete = "off";
-      manualInput.disabled = !connected || pendingActions.has("global");
-      const manualBtn = element("button", "button", "Dán token");
-      manualBtn.type = "button";
-      manualBtn.disabled =
-        !connected || pendingActions.has("global") || !manualInput.value.trim();
-      manualInput.addEventListener("input", () => {
-        manualBtn.disabled =
-          !connected ||
-          pendingActions.has("global") ||
-          !manualInput.value.trim();
-      });
-      manualBtn.addEventListener("click", () => {
-        const token = manualInput.value.trim();
-        if (!token) {
-          showFeedback("Dán access token của phiên Xingchi.", "error");
-          manualInput.focus();
-          return;
-        }
-        void perform(
-          "account:manual",
-          { token },
-          "Đã xác minh token. Kiểm tra ID và email trước khi xác nhận thêm.",
-        );
-      });
-      manualRow.append(manualInput, manualBtn);
-      container.append(title, identity, row, manualRow);
+      container.append(title, identity, row);
+      if (!awaitingCapture) container.append(element("p", "hint",
+        "Tài khoản mới bật cả tự điểm danh và spin, bắt đầu chạy sau khi bạn xác nhận. Kết nối lại giữ lựa chọn bật/tắt trước đó."));
     };
     build(ui.pendingContent);
     if (ui.managePending) build(ui.managePending);
@@ -406,6 +414,7 @@
   function renderManage() {
     if (!ui.manageList) return;
     const rows = model.sortAccounts(state.accounts, "updated-desc");
+    syncKeyViews(keyViews.manage, rows);
     ui.manageList.replaceChildren(
       ...rows.map((account) => renderAccount(account, { management: true })),
     );
@@ -420,7 +429,8 @@
         (account.enabled === true || account.spinEnabled === true),
     );
     ui.manageStart.disabled =
-      !connected || pendingActions.size > 0 || running || !runnable;
+      !connected || pendingActions.size > 0 || queue.stopping === true || queue.running === true || !runnable ||
+      state.accounts.some((account) => account.busy === true && account.busyKind !== "balance");
     ui.manageStop.disabled =
       !connected ||
       pendingActions.has("queue:stop") ||
@@ -451,6 +461,7 @@
     ui.retry.hidden = true;
     ui.accountList.setAttribute("aria-busy", "false");
     render();
+    acceptConnectionError(next);
     return true;
   }
 
@@ -473,7 +484,7 @@
       try {
         const response = await send("state:get");
         if (!acceptState(response.state)) throw new Error("INVALID_STATE");
-        showFeedback("");
+        if (!connectionErrorCode) showFeedback("");
         return true;
       } catch {
         connected = false;
@@ -499,12 +510,15 @@
       (pendingActions.size > 0 && type !== "queue:stop")
     )
       return false;
+    if (type === "queue:stop") hideKeyViews();
+    else if (["account:remove", "account:switch", "account:relogin"].includes(type)) hideKeyViews(fields.accountId);
     pendingActions.add(type);
     showFeedback("Đang xử lý…");
     render();
     try {
       const response = await send(type, fields);
       if (!response.state) await readState();
+      if (type === "account:confirm") await send("automation:wake");
       showFeedback(success || "Đã cập nhật trạng thái.", "success");
       return true;
     } catch (error) {
@@ -910,6 +924,15 @@
       manageRow.append(removeBtn);
       actions.append(manageRow);
     }
+    const views = management ? keyViews.manage : keyViews.main;
+    let widget = views.get(account.accountId);
+    if (!widget) {
+      widget = XingchiApiKeys.create({ accountId: account.accountId, send,
+        isActive: () => views.get(account.accountId) === widget && (!management || !ui.managePanel.hidden) });
+      views.set(account.accountId, widget);
+    }
+    widget.update(account, connected);
+    card.append(widget.element);
     card.append(toggles, quick, actions);
     return card;
   }
@@ -921,6 +944,7 @@
       state.alerts,
     );
     const rows = model.sortAccounts(filtered, ui.accountSort.value || "name");
+    syncKeyViews(keyViews.main, rows);
     ui.accountList.replaceChildren(...rows.map(renderAccount));
     setText(
       ui.accountCount,
@@ -1103,7 +1127,9 @@
     else if (queue.running)
       ui.queueStatus.textContent =
         "Hàng đợi đang xử lý lần lượt theo lựa chọn trong cửa sổ quản lý.";
-    else if (busy) ui.queueStatus.textContent = "Một tài khoản đang bận xử lý.";
+    else if (busy) ui.queueStatus.textContent = state.accounts.some((account) => account.busy === true && account.busyKind === "balance")
+      ? "Đang cập nhật số dư. Bắt đầu hàng đợi sẽ xếp hàng sau lượt đọc hiện tại."
+      : "Một tài khoản đang bận xử lý.";
     else
       ui.queueStatus.textContent =
         "Hàng đợi đang nghỉ. Làm mới tất cả chỉ tải dữ liệu, không khởi chạy tự động hóa.";
@@ -1113,7 +1139,8 @@
         (account.enabled === true || account.spinEnabled === true),
     );
     ui.startQueue.disabled =
-      !connected || pendingActions.size > 0 || running || !readyForQueue;
+      !connected || pendingActions.size > 0 || stopping || queue.running === true || !readyForQueue ||
+      state.accounts.some((account) => account.busy === true && account.busyKind !== "balance");
     const refreshPending =
       pendingActions.has("accounts:refresh") ||
       pendingActions.has("account:refresh");
@@ -1130,6 +1157,8 @@
   }
 
   function render() {
+    syncKeyViews(keyViews.manage, state.accounts);
+    for (const account of state.accounts) keyViews.manage.get(account.accountId)?.update(account, connected);
     renderSummary();
     renderAccounts();
     renderHistoryFilters();

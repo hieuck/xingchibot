@@ -15,6 +15,7 @@ const source = await readFile(
   "utf8",
 ).catch(() => "");
 let model;
+const keySource = await readFile(new URL('../api-keys.js', import.meta.url), 'utf8').catch(() => '');
 try {
   model = require("../dashboard-model.js");
 } catch {
@@ -119,7 +120,10 @@ class TestElement {
     list.push(listener);
     this.listeners.set(type, list);
   }
+  get isConnected() { return this === this.ownerDocument || Boolean(this.parentNode?.isConnected); }
+  removeEventListener(type, listener) { this.listeners.set(type, (this.listeners.get(type) || []).filter((entry) => entry !== listener)); }
   dispatch(type, fields = {}) {
+    if (type === 'click' && this.disabled) return;
     const event = {
       type,
       target: this,
@@ -206,6 +210,7 @@ function documentFromHtml(markup) {
   const document = new TestElement("document");
   document.ownerDocument = document;
   document.visibilityState = "visible";
+  document.hasFocus = () => true;
   document.createElement = (tagName) => new TestElement(tagName, {}, document);
   const stack = [document];
   const tokens = markup.match(/<!--[\s\S]*?-->|<![^>]*>|<[^>]+>|[^<]+/g) || [];
@@ -294,20 +299,28 @@ function runDashboard({
       },
     ),
   };
+  let clock = 10000; let timerId = 0; const timers = new Map(); const copies = [];
+  class Clock extends Date { static now() { return clock; } }
   const sandbox = vm.createContext({
     document,
     window,
     chrome,
     Intl,
-    Date,
-    console: { error() {} },
+    Date: Clock,
+    navigator: { clipboard: { writeText(value) { copies.push(value); return Promise.resolve(); } } },
+    setTimeout(fn, delay) { const id = ++timerId; timers.set(id, { at: clock + delay, fn }); return id; },
+    clearTimeout(id) { timers.delete(id); },
+    console: new Proxy({}, { get() { return () => { throw new Error('Dashboard must not log API keys'); }; } }),
   });
   sandbox.XingchiDashboardModel = model;
+  vm.runInContext(keySource, sandbox, { filename: "api-keys.js" });
   vm.runInContext(source, sandbox, { filename: "dashboard.js" });
   return {
     document,
     window,
     messages,
+    copies,
+    advance(ms) { clock += ms; for (const [id, timer] of [...timers]) if (timer.at <= clock) { timers.delete(id); timer.fn(); } },
     permissionCalls,
     openPopupCalls,
     el: (id) => document.getElementById(id),
@@ -753,6 +766,29 @@ test("history filters update the DOM by account and result", async () => {
   assert.equal(app.el("history-empty").hidden, false);
 });
 
+test("balance-only reads keep the dashboard queue start clickable without unlocking refreshes", async () => {
+  const initial = state([account({ enabled: true, busy: true, busyKind: "balance" })]);
+  const app = runDashboard({ initial });
+  await flush();
+  app.el("manage-accounts").dispatch("click");
+  assert.equal(app.el("start-queue").disabled, false, "A passive balance read must not block explicit automation");
+  assert.equal(app.el("manage-start").disabled, false, "The management panel must accept the same start");
+  assert.equal(app.el("stop-queue").disabled, false);
+  assert.equal(app.el("refresh-all").disabled, true);
+  assert.match(app.el("queue-status").textContent, /số dư/);
+  app.el("start-queue").dispatch("click");
+  await flush();
+  assert.equal(app.messages.filter(({ type }) => type === "queue:start").length, 1);
+  for (const busyKind of ["automation", "refresh", "checkin", undefined]) {
+    app.publish(state([account({ enabled: true, busy: true, busyKind })]));
+    assert.equal(app.el("start-queue").disabled, true, `Keep the lock for ${busyKind || "unknown"} work`);
+  }
+  app.publish({ ...initial, queue: { running: false, stopping: true } });
+  assert.equal(app.el("start-queue").disabled, true, "Do not restart while Stop is pending");
+  app.publish({ ...initial, queue: { running: true, mode: "automation" } });
+  assert.equal(app.el("start-queue").disabled, true, "Do not start another queue while one is reserved");
+});
+
 test("queue stop remains available while a GET-only refresh-all operation is in flight", async () => {
   assert.ok(
     html && source && model,
@@ -928,107 +964,122 @@ test("add account from the dashboard posts account:add", async () => {
   );
 });
 
-test("pending add: capture then confirm with label, and manual token posts the right messages", async () => {
-  const base = {
-    accounts: [],
-    history: [],
-    alerts: [],
-    queue: { running: false },
-  };
+test("pending add captures and confirms through the linked tab before one automation wake", async () => {
+  const base = state();
   const awaitingCapture = {
     ...base,
-    pending: {
-      tabId: "t1",
-      accountId: null,
-      identity: null,
-      status: "awaiting-capture",
-      expiresAt: Date.now() + 60000,
-    },
+    pending: { tabId: 17, accountId: null, identity: null, status: "awaiting-capture" },
   };
   const awaitingConfirm = {
     ...base,
-    pending: {
-      tabId: "t1",
-      accountId: "c1",
-      identity: { email: "new@example.test", username: "newuser" },
-      status: "awaiting-confirmation",
-      expiresAt: Date.now() + 60000,
-    },
+    pending: { tabId: 17, accountId: "c1", identity: { email: "new@example.test", username: "newuser" }, status: "awaiting-confirmation" },
   };
-  const done = {
-    ...base,
-    pending: null,
-    accounts: [account({ accountId: "c1", label: "Tài khoản mới" })],
-  };
-  const app = runDashboard({
-    initial: awaitingCapture,
-    handle: (message) => {
-      if (message.type === "account:capture")
-        return { ok: true, state: awaitingConfirm };
-      if (message.type === "account:confirm") return { ok: true, state: done };
-      if (message.type === "account:manual")
-        return { ok: true, state: awaitingConfirm };
-      return { ok: true, state: awaitingCapture };
-    },
+  const done = { ...base, pending: null, accounts: [account({ accountId: "c1", label: "Tài khoản mới" })] };
+  const app = runDashboard({ initial: awaitingCapture, handle: (message) => {
+    if (message.type === "account:capture") return { ok: true, state: awaitingConfirm };
+    if (message.type === "account:confirm" || message.type === "automation:wake") return { ok: true, state: done };
+    return { ok: true, state: awaitingCapture };
+  } });
+  await flush();
+  assert.equal(app.el("pending-panel").hidden, false);
+  assert.equal(Boolean(app.el("pending-content").querySelector("input")), false);
+  const capture = app.el("pending-content").querySelector("button");
+  capture.dispatch("click");
+  await flush();
+  assert.equal(app.messages.filter((message) => message.type === "account:capture").length, 1);
+  assert.equal(app.messages.some((message) => message.type === "automation:wake"), false);
+  const label = app.el("pending-content").querySelector(".pending-label");
+  label.value = "Tài khoản mới";
+  label.dispatch("input");
+  const confirm = app.el("pending-content").querySelectorAll("button").find((button) => button.textContent.includes("Xác nhận"));
+  confirm.dispatch("click");
+  await flush();
+  assert.deepEqual(app.messages.find((message) => message.type === "account:confirm"), { type: "account:confirm", accountId: "c1", label: "Tài khoản mới" });
+  assert.equal(app.messages.filter((message) => message.type === "automation:wake").length, 1);
+  assert.equal(app.el("pending-panel").hidden, true);
+});
+
+test("confirmation keeps automation wake failure visible instead of reporting success", async () => {
+  const initial = { ...state(), pending: { tabId: 17, accountId: "c1", identity: { id: "c1" }, status: "awaiting-confirmation" } };
+  const done = { ...state([account({ accountId: "c1" })]), pending: null };
+  const app = runDashboard({ initial, handle: (message) => {
+    if (message.type === "account:confirm") return { ok: true, state: done };
+    if (message.type === "automation:wake") return { ok: false, error: { code: "TIMEOUT" }, state: done };
+    return { ok: true, state: initial };
+  } });
+  await flush();
+  const label = app.el("pending-content").querySelector(".pending-label");
+  label.value = "Confirmed";
+  label.dispatch("input");
+  app.el("pending-content").querySelectorAll("button").find((button) => button.textContent.includes("Xác nhận")).dispatch("click");
+  await flush();
+  assert.deepEqual(app.messages.slice(-2).map((message) => message.type), ["account:confirm", "automation:wake"]);
+  assert.equal(app.el("pending-panel").hidden, true);
+  assert.equal(app.el("feedback").dataset.tone, "error");
+  assert.match(app.el("feedback").textContent, /phản hồi quá lâu/);
+});
+
+for (const tabId of [null, "17", undefined]) {
+  test(`pending candidate without an integer tab (${String(tabId)}) offers add rather than capture`, async () => {
+    const initial = { ...state(), pending: { tabId, accountId: "c1", identity: { id: "c1" }, status: "awaiting-confirmation" } };
+    const app = runDashboard({ initial });
+    await flush();
+    const buttons = app.el("pending-content").querySelectorAll("button");
+    assert.equal(buttons.some((button) => button.textContent.includes("Xác minh")), false);
+    const add = buttons.find((button) => button.textContent.includes("Thêm tài khoản"));
+    assert.ok(add);
+    add.dispatch("click");
+    await flush();
+    assert.equal(app.messages.some((message) => message.type === "account:add"), true);
+    assert.equal(app.messages.some((message) => message.type === "account:capture"), false);
   });
+}
+
+test("an expired connection hides pending actions and exposes recovery on initial state", async () => {
+  const expired = { ...state(), pending: null, connectionError: { code: "CAPTURE_EXPIRED", message: "raw-secret-message" } };
+  const app = runDashboard({ initial: expired });
   await flush();
-  assert.equal(
-    app.el("pending-panel").hidden,
-    false,
-    "pending panel visible while awaiting capture",
-  );
-  assert.ok(
-    app.el("pending-content").textContent.includes("Xác minh đăng nhập"),
-    "prompts to verify login",
-  );
-  const captureBtn = [
-    ...app.el("pending-content").querySelectorAll("button"),
-  ].find((b) => b.textContent.includes("Xác minh đăng nhập"));
-  captureBtn.dispatch("click");
+  assert.equal(app.el("pending-panel").hidden, true);
+  assert.equal(app.el("pending-content").children.length, 0);
+  assert.equal(app.el("manage-pending").children.length, 0);
+  assert.equal(app.el("feedback").hidden, false);
+  assert.equal(app.el("feedback").dataset.tone, "error");
+  assert.match(app.el("feedback").textContent, /Thêm tài khoản|Đăng nhập lại/);
+  assert.doesNotMatch(app.el("feedback").textContent, /raw-secret-message/);
+  assert.equal(app.messages.some((message) => message.type === "automation:wake"), false);
+});
+
+test("expiry broadcasts clear confirmation without replacing a later action failure", async () => {
+  const initial = { ...state(), pending: { tabId: 17, accountId: "c1", identity: { id: "c1" }, status: "awaiting-confirmation" } };
+  const expired = { ...state(), pending: null, connectionError: { code: "CAPTURE_EXPIRED" } };
+  const app = runDashboard({ initial, handle: (message) => message.type === "account:add"
+    ? { ok: false, error: { code: "TIMEOUT" }, state: expired } : { ok: true, state: initial } });
   await flush();
-  assert.ok(
-    app.messages.some((m) => m.type === "account:capture"),
-    "capture posts account:capture",
-  );
-  assert.ok(
-    app.el("pending-content").textContent.includes("Xác nhận tài khoản mới"),
-    "show confirmation step",
-  );
-  const labelInput = app.el("pending-content").querySelector(".pending-label");
-  assert.ok(labelInput, "label input present");
-  labelInput.value = "Tài khoản mới";
-  labelInput.dispatch("input");
-  const confirmBtn = [
-    ...app.el("pending-content").querySelectorAll("button"),
-  ].find((b) => b.textContent.includes("Xác nhận thêm tài khoản"));
-  assert.ok(confirmBtn, "confirm button present");
-  confirmBtn.dispatch("click");
+  assert.equal(app.el("pending-panel").hidden, false);
+  app.publish(expired);
+  assert.equal(app.el("pending-panel").hidden, true);
+  assert.equal(app.el("feedback").dataset.tone, "error");
+  app.el("add-account").dispatch("click");
   await flush();
-  const confirm = app.messages.find((m) => m.type === "account:confirm");
-  assert.ok(confirm, "confirm posts account:confirm");
-  assert.equal(confirm.accountId, "c1");
-  assert.equal(confirm.label, "Tài khoản mới");
-  // manual token path
-  const app2 = runDashboard({
-    initial: awaitingCapture,
-    handle: (message) =>
-      message.type === "account:manual"
-        ? { ok: true, state: awaitingConfirm }
-        : { ok: true, state: awaitingCapture },
-  });
+  const actionError = app.el("feedback").textContent;
+  assert.match(actionError, /phản hồi quá lâu/);
+  app.publish(expired);
+  assert.equal(app.el("feedback").textContent, actionError);
+});
+
+test("a new connection attempt clears the expiry notice and permits a later expiry", async () => {
+  const expired = { ...state(), pending: null, connectionError: { code: "CAPTURE_EXPIRED" } };
+  const restarted = { ...state(), connectionError: null, pending: { tabId: 18, status: "awaiting-capture" } };
+  const app = runDashboard({ initial: expired, handle: (message) => message.type === "account:add"
+    ? { ok: true, state: restarted } : { ok: true, state: expired } });
   await flush();
-  const manualInput = app2.el("pending-content").querySelector("input");
-  assert.ok(manualInput, "manual token input present");
-  manualInput.value = "tok-123";
-  manualInput.dispatch("input");
-  const manualBtn = [
-    ...app2.el("pending-content").querySelectorAll("button"),
-  ].find((b) => b.textContent.includes("Dán token"));
-  manualBtn.dispatch("click");
+  app.el("add-account").dispatch("click");
   await flush();
-  const manual = app2.messages.find((m) => m.type === "account:manual");
-  assert.ok(manual, "manual posts account:manual");
-  assert.equal(manual.token, "tok-123");
+  assert.equal(app.el("feedback").dataset.tone, "success");
+  assert.equal(app.el("pending-panel").hidden, false);
+  app.publish(expired);
+  assert.equal(app.el("pending-panel").hidden, true);
+  assert.equal(app.el("feedback").dataset.tone, "error");
 });
 
 test("inline quick actions post checkin:run, spin:resume, and timezone resetTimezone", async () => {
@@ -1099,6 +1150,57 @@ test("attention banner offers the right primary action per account", async () =>
     "relogin posts account:relogin",
   );
 });
+
+const DASHBOARD_KEY = 'synthetic_dashboard_key_abcdefghijklmnopqrstuvwxyz';
+const apiAccount = (changes = {}) => account({ accountId: '42', identity: { id: '42', email: 'keys@example.test' }, keyViewVersion: 'worker-a:7:0', ...changes });
+const apiHandle = (message, current) => message.type === 'account:keys:list'
+  ? { ok: true, accountId: '42', keyViewVersion: 'worker-a:7:0', items: [{ id: '11', name: 'Ứng dụng A', status: 'active' }], page: 1, pages: 1, total: 1 }
+  : message.type === 'account:key:reveal' ? { ok: true, accountId: '42', keyViewVersion: 'worker-a:7:0', keyId: '11', key: DASHBOARD_KEY }
+    : { ok: true, state: current };
+const showDashboardKey = async (widget) => {
+  widget.querySelector('.api-keys-load').dispatch('click'); await flush();
+  widget.querySelector('.api-key-show').dispatch('click'); await flush();
+};
+
+test('API key dashboard retains each widget across balance renders without sharing plaintext with management', async () => {
+  const initial = state([apiAccount()]); const app = runDashboard({ initial, handle: apiHandle }); await flush();
+  assert.deepEqual(app.messages.map((message) => message.type), ['state:get']);
+  const main = app.el('account-list').querySelector('.api-keys'); assert.ok(main, 'main account card exposes API key widget');
+  await showDashboardKey(main); app.advance(20000);
+  app.el('manage-accounts').dispatch('click');
+  const manage = app.el('manage-list').querySelector('.api-keys'); assert.ok(manage); assert.notEqual(main, manage);
+  assert.equal(manage.textContent.includes(DASHBOARD_KEY), false);
+  app.publish(state([apiAccount({ busy: true, busyKind: 'keys', dashboard: { profile: { balance: 99 } } })]));
+  assert.equal(app.el('account-list').querySelector('.api-keys'), main);
+  assert.equal(app.el('manage-list').querySelector('.api-keys'), manage);
+  assert.equal(main.querySelector('.api-key-value').textContent, DASHBOARD_KEY);
+  app.advance(10000); assert.equal(main.textContent.includes(DASHBOARD_KEY), false);
+  assert.equal(app.messages.some((message) => message.type === 'automation:wake'), false);
+});
+
+test('API key closing management scrubs its connected node and drops its late reply', async () => {
+  const gate = deferred(); const initial = state([apiAccount()]);
+  const app = runDashboard({ initial, handle: (message) => message.type === 'account:key:reveal' ? gate.promise : apiHandle(message, initial) }); await flush();
+  app.el('manage-accounts').dispatch('click'); const manage = app.el('manage-list').querySelector('.api-keys'); assert.ok(manage);
+  manage.querySelector('.api-keys-load').dispatch('click'); await flush(); manage.querySelector('.api-key-show').dispatch('click');
+  app.el('manage-close').dispatch('click'); gate.resolve(apiHandle({ type: 'account:key:reveal' }, initial)); await flush();
+  assert.equal(app.el('manage-panel').hidden, true); assert.equal(manage.textContent.includes(DASHBOARD_KEY), false);
+  app.el('manage-accounts').dispatch('click'); assert.equal(app.el('manage-list').textContent.includes(DASHBOARD_KEY), false);
+});
+for (const action of ['filter', 'remove', 'reconnect', 'stop']) {
+  test(`API key dashboard ${action} invalidates pending responses and scrubs retired nodes`, async () => {
+    const gate = deferred(); const initial = state([apiAccount()]);
+    const app = runDashboard({ initial, handle: (message) => message.type === 'account:key:reveal' ? gate.promise : apiHandle(message, initial) }); await flush();
+    const widget = app.el('account-list').querySelector('.api-keys'); assert.ok(widget);
+    widget.querySelector('.api-keys-load').dispatch('click'); await flush(); widget.querySelector('.api-key-show').dispatch('click');
+    if (action === 'filter') { app.el('account-search').value = 'no-account-matches'; app.el('account-search').dispatch('input'); }
+    else if (action === 'remove') app.publish(state());
+    else if (action === 'reconnect') app.publish(state([apiAccount({ keyViewVersion: 'worker-a:8:0' })]));
+    else { app.publish({ ...initial, queue: { running: true } }); app.el('stop-queue').dispatch('click'); }
+    gate.resolve(apiHandle({ type: 'account:key:reveal' }, initial)); await flush();
+    assert.equal(app.document.textContent.includes(DASHBOARD_KEY), false); assert.equal(widget.textContent.includes(DASHBOARD_KEY), false);
+  });
+}
 
 test("account cards toggle auto checkin and spin inline through the worker", async () => {
   const app = runDashboard({ initial: state([account()]) });

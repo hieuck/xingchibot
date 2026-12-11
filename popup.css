@@ -50,10 +50,23 @@ button, input, select, [tabindex] { scroll-margin-block: 16px; }
 :focus-visible { outline: 3px solid var(--focus); outline-offset: 3px; }
 h1, h2, h3, p, dl { margin: 0; }
 h1 { font-size: 20px; line-height: 1.25; letter-spacing: -.4px; }
+.app-version { color: var(--muted); font-size: 12px; font-weight: 500; letter-spacing: normal; white-space: nowrap; }
 h2 { font-size: 15px; font-weight: 650; }
 h3 { font-size: 15px; font-weight: 650; overflow-wrap: anywhere; }
 .muted { color: var(--muted); font-size: 13px; }
 .hint { color: var(--muted); font-size: 12px; }
+.api-keys { min-width: 0; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
+.api-keys-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.api-keys-title { margin: 0; font-size: 14px; }
+.api-keys-note, .api-keys-feedback { margin-top: 8px; overflow-wrap: anywhere; }
+.api-keys-list { display: grid; gap: 10px; margin-top: 10px; }
+.api-key-row { display: grid; min-width: 0; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; }
+.api-key-name { overflow-wrap: anywhere; font-size: 13px; font-weight: 600; }
+.api-key-value { display: block; min-width: 0; max-width: 100%; max-height: 9em; overflow: auto; padding: 8px; border-radius: 6px; background: var(--subtle); overflow-wrap: anywhere; white-space: pre-wrap; user-select: all; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.api-key-actions, .api-keys-pager { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.api-key-actions .button { flex: 1; }
+.api-keys-pager { margin-top: 10px; }
+.api-keys-page { flex: 1; text-align: center; }
 .app-header { display: flex; align-items: center; gap: 12px; padding: 20px; border-bottom: 1px solid var(--line); background: var(--surface); }
 .brand-mark { display: grid; place-items: center; width: 40px; height: 40px; flex-shrink: 0; border-radius: 12px; background: var(--primary); color: #fff; font-size: 22px; font-weight: 750; }
 .count { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; }
@@ -77,12 +90,9 @@ main { display: grid; gap: 20px; padding: 20px; }
 .identity-grid { display: grid; gap: 8px; }
 dt { color: var(--muted); font-size: 12px; }
 dd { margin: 2px 0 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
-#candidate-form, #manual-form, #register-form { display: grid; gap: 8px; }
-#candidate-form > label, #manual-form > label, #register-form > label { font-size: 13px; font-weight: 600; }
+#candidate-form, #register-form { display: grid; gap: 8px; }
+#candidate-form > label, #register-form > label { font-size: 13px; font-weight: 600; }
 input[type="text"], input[type="email"], input[type="password"] { width: 100%; min-height: 44px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--surface); color: var(--ink); font-size: 14px; }
-.manual-entry { border-top: 1px solid var(--line); padding-top: 4px; }
-.manual-entry > summary { display: list-item; min-height: 44px; padding-block: 12px; color: var(--muted); cursor: pointer; font-size: 12px; }
-#manual-token:disabled { opacity: .55; }
 .section-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .queue-panel > .section-heading { margin-bottom: 0; }
 .empty-state { padding: 24px 16px; border: 1px dashed var(--line); border-radius: 16px; text-align: center; }

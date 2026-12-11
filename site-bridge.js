@@ -17,20 +17,25 @@
     } catch { return { token: null, refreshToken: null }; }
   }
 
-  function checkToken() {
+  let checking = false;
+  async function checkToken() {
+    if (checking) return;
+    checking = true;
     try {
+      const permit = await chrome.runtime.sendMessage({ type: 'site:capture-check' });
+      if (!permit?.nonce) { lastSeenToken = null; return; }
       const { token, refreshToken } = readSession();
-      if (token && token !== lastSeenToken) {
-        lastSeenToken = token;
-        chrome.runtime.sendMessage({ type: 'site:token-detected', token, refreshToken }).catch(() => {});
-      } else if (!token && lastSeenToken) {
-        lastSeenToken = null;
-      }
-    } catch { /* Ignore read errors; the worker will handle capture failures. */ }
+      const seen = `${permit.nonce}:${token}`;
+      if (token && seen !== lastSeenToken) {
+        lastSeenToken = seen;
+        await chrome.runtime.sendMessage({ type: 'site:token-detected', token, refreshToken, nonce: permit.nonce });
+      } else if (!token) lastSeenToken = null;
+    } catch { /* The next permitted check or explicit capture can retry. */ }
+    finally { checking = false; }
   }
 
-  // Check immediately on script load and every 2 seconds to detect login/logout.
-  checkToken();
+  // Ask before reading the website session; only an active user connection grants a nonce.
+  void checkToken();
   if (typeof setInterval === 'function') setInterval(checkToken, 2000);
 
   // Manual capture on demand (existing flow for explicit capture requests).

@@ -1,6 +1,6 @@
 # Thiết kế XingchiBot 0.1
 
-Ngày 27/11/2026. Phạm vi bản đầu được chọn trong công việc Hiếu đã giao: nhiều tài khoản, tự điểm danh bật/tắt và bảng quota/chi phí/lượt quay/hộp. Tham chiếu khảo sát live: `../LIVE-RECON-2026-11-27.md`.
+Ngày 27/11/2026. Phạm vi bản đầu: nhiều tài khoản, tự điểm danh bật/tắt và bảng quota/chi phí/lượt quay/hộp. Báo cáo quan sát tài khoản thật được giữ cục bộ và không thuộc nội dung phát hành trong Git.
 
 ## Kết quả cần đạt
 

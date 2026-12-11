@@ -13,7 +13,7 @@ const files = await import('../tools/runtime-files.mjs').then((module) => module
 test('release includes every dashboard, worker dependency and notification icon', async () => {
   for (const file of ['manifest.json', 'popup.html', 'popup.css', 'popup.js', 'service-worker.js', 'site-bridge.js',
     'insights.js', 'dashboard.html', 'dashboard.css', 'dashboard.js', 'dashboard-model.js', 'icon-128.png', 'README.md',
-    'login-helper.js', 'register-helper.js']) {
+    'login-helper.js', 'register-helper.js', 'api-keys.js']) {
     assert.ok(files.includes(file), `The release must ship ${file}`);
     assert.ok((await readFile(new URL(file, root))).length > 0);
   }

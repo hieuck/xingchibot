@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "XingchiBot",
-  "version": "0.5.2",
+  "version": "0.5.11",
   "description": "Quản lý nhiều tài khoản, tự điểm danh và spin vé sự kiện XingchiAPI.",
   "minimum_chrome_version": "102",
   "permissions": ["storage", "alarms", "webRequest", "scripting"],

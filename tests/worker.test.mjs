@@ -278,7 +278,7 @@ function response(data, status = 200) {
   return { ok: status >= 200 && status < 300, status, async json() { return { code: status === 200 ? 0 : status, data }; } };
 }
 
-test('account capture verifies identity, defaults to opt-in and confines credentials to the extension token store', async () => {
+test('account capture verifies identity and confines credentials to the extension token store', async () => {
   const h = await harness();
   const account = await h.add(101, undefined, undefined, true);
   const state = await h.state();
@@ -662,6 +662,7 @@ for (const section of ['dedicated', 'dedicatedBalance']) {
   test(`worker recovery accepts ${section} storage and sanitizes saved errors using known codes`, async () => {
     const h = await harness();
     const account = await h.add(903);
+    delete h.chrome.storage.local.data['xingchi.accounts.v1'][0].balance; // Legacy metadata has no durable balance.
     const session = clone(h.chrome.storage.session.data);
     session['xingchi.runtime.v1'][0].dashboard = {
       profile: { balance: 5, token: 'unsafe-restored-secret' },
@@ -797,6 +798,209 @@ test('service worker restart restores sanitized dashboard data but never reruns 
   assert.equal(restarted.requests.length, 0);
 });
 
+for (const restartEvent of ['onInstalled', 'onStartup']) {
+  test(`balances survive ${restartEvent} with an empty session while completed accounts stay idle`, async () => {
+    const original = await harness();
+    for (const [id, balance] of [[2601, 12.5], [2602, 0], [2603, 47]]) {
+      const account = await original.add(id, undefined, undefined, true);
+      original.profiles.get(account.token).balance = balance;
+      original.claimed.set(account.token, true);
+      original.lottery.set(account.token, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+    }
+    await original.send({ type: 'automation:wake' });
+    const before = await original.idle();
+    assert.equal(original.requests.filter((request) => request.method === 'POST').length, 0);
+    const restored = await harness({ local: original.chrome.storage.local.data, initialTime: '2026-11-27T09:10:00Z' });
+    await restored.emit(restored.chrome.runtime[restartEvent]);
+    const after = await restored.state();
+    assert.deepEqual(after.accounts.map((account) => [account.accountId, account.dashboard?.profile?.balance]),
+      [['2601', 12.5], ['2602', 0], ['2603', 47]], 'Each account keeps its own last known balance, including zero');
+    assert.deepEqual(after.accounts.map((account) => account.lastCheckedAt), before.accounts.map((account) => account.lastCheckedAt));
+    assert.equal(restored.requests.length, 0, 'Restoring balances must not fetch profiles or restart completed work');
+    assert.ok(after.accounts.every((account) => !account.busy && account.dashboard.checkin.claimed_today));
+  });
+}
+
+test('a legacy session balance is migrated before a later reload clears the session', async () => {
+  const original = await harness();
+  await original.add(2604);
+  await original.send({ type: 'account:refresh', accountId: '2604' });
+  const local = clone(original.chrome.storage.local.data);
+  delete local['xingchi.accounts.v1'][0].balance;
+  const first = await harness({ local, session: original.chrome.storage.session.data });
+  assert.equal((await first.state()).accounts[0].dashboard.profile.balance, 10);
+  const second = await harness({ local: first.chrome.storage.local.data });
+  assert.equal((await second.state()).accounts[0].dashboard?.profile?.balance, 10);
+  assert.equal(first.requests.length + second.requests.length, 0);
+});
+
+test('legacy malformed session balances become unknown before being migrated', async () => {
+  const original = await harness();
+  await original.add(2611);
+  const local = clone(original.chrome.storage.local.data);
+  delete local['xingchi.accounts.v1'][0].balance;
+  for (const invalid of [true, { balance: 7, token: 'synthetic-legacy-balance-secret' }, [7], '10']) {
+    const session = clone(original.chrome.storage.session.data);
+    session['xingchi.runtime.v1'][0].dashboard = { profile: { balance: invalid } };
+    const restored = await harness({ local, session });
+    const after = (await restored.state()).accounts[0];
+    assert.equal(after.dashboard?.profile?.balance ?? null, null);
+    assert.equal(restored.chrome.storage.local.data['xingchi.accounts.v1'][0].balance, null);
+    assert.ok(!JSON.stringify([after, withoutTokens(restored.chrome.storage.local.data)]).includes('synthetic-legacy-balance-secret'));
+    assert.equal(restored.requests.length, 0);
+  }
+});
+
+test('a newer durable balance overrides an older session balance after reload', async () => {
+  const original = await harness();
+  const account = await original.add(2605);
+  await original.send({ type: 'account:refresh', accountId: account.id });
+  const staleSession = clone(original.chrome.storage.session.data);
+  original.profiles.get(account.token).balance = 0;
+  original.advance(300000);
+  await original.send({ type: 'account:refresh', accountId: account.id });
+  const restored = await harness({ local: original.chrome.storage.local.data, session: staleSession });
+  const after = (await restored.state()).accounts[0];
+  assert.equal(after.dashboard.profile.balance, 0);
+  assert.equal(after.lastCheckedAt, '2026-11-27T09:05:00.000Z');
+  assert.equal(restored.requests.length, 0);
+});
+
+test('session expiry clears a saved balance and an older session snapshot cannot revive it', async () => {
+  const original = await harness();
+  const account = await original.add(2606);
+  await original.send({ type: 'account:refresh', accountId: account.id });
+  const staleSession = clone(original.chrome.storage.session.data);
+  original.profiles.delete(account.token);
+  assert.equal((await original.send({ type: 'account:refresh', accountId: account.id })).ok, false);
+  const restored = await harness({ local: original.chrome.storage.local.data, session: staleSession });
+  const after = (await restored.state()).accounts[0];
+  assert.equal(after.status, 'needs-login');
+  assert.equal(after.dashboard?.profile?.balance ?? null, null);
+  assert.equal(restored.requests.length, 0);
+});
+
+test('invalid durable balances stay unknown and are cleaned instead of reviving old session values', async () => {
+  const original = await harness();
+  await original.add(2607);
+  await original.send({ type: 'account:refresh', accountId: '2607' });
+  for (const invalid of ['synthetic-invalid-balance', true, { token: 'synthetic-invalid-balance' }, NaN, Infinity, -Infinity, null]) {
+    const local = clone(original.chrome.storage.local.data);
+    local['xingchi.accounts.v1'][0].balance = invalid;
+    const restored = await harness({ local, session: original.chrome.storage.session.data });
+    const after = (await restored.state()).accounts[0];
+    assert.equal(after.dashboard?.profile?.balance ?? null, null);
+    assert.equal(restored.chrome.storage.local.data['xingchi.accounts.v1'][0].balance, null);
+    assert.ok(!JSON.stringify([after, withoutTokens(restored.chrome.storage.local.data)]).includes('synthetic-invalid-balance'));
+    assert.equal(restored.requests.length, 0);
+  }
+});
+
+test('a failed refresh keeps the last known balance across a reload without retrying the API', async () => {
+  let offline = false;
+  const original = await harness({ route: (request) => { if (offline && request.path === '/user/profile') throw new Error('Offline'); } });
+  await original.add(2608);
+  await original.send({ type: 'account:refresh', accountId: '2608' });
+  offline = true;
+  assert.equal((await original.send({ type: 'account:refresh', accountId: '2608' })).ok, false);
+  const restored = await harness({ local: original.chrome.storage.local.data });
+  const after = (await restored.state()).accounts[0];
+  assert.equal(after.dashboard?.profile?.balance, 10);
+  assert.equal(after.lastCheckedAt, '2026-11-27T09:00:00.000Z');
+  assert.equal(restored.requests.length, 0);
+});
+
+test('an account without a balance reading stays unknown after reload rather than becoming zero', async () => {
+  const original = await harness();
+  await original.add(2609);
+  const restored = await harness({ local: original.chrome.storage.local.data });
+  const after = (await restored.state()).accounts[0];
+  assert.equal(after.dashboard?.profile?.balance ?? null, null);
+  assert.equal(after.lastCheckedAt, null);
+  assert.equal(restored.requests.length, 0);
+});
+
+test('removing an account also removes its saved balance despite an older session snapshot', async () => {
+  const original = await harness();
+  await original.add(2610);
+  await original.send({ type: 'account:refresh', accountId: '2610' });
+  const staleSession = clone(original.chrome.storage.session.data);
+  await original.send({ type: 'account:remove', accountId: '2610' });
+  const restored = await harness({ local: original.chrome.storage.local.data, session: staleSession });
+  assert.deepEqual((await restored.state()).accounts, []);
+  assert.deepEqual(restored.chrome.storage.local.data['xingchi.accounts.v1'], []);
+  assert.equal(restored.requests.length, 0);
+});
+
+for (const restartEvent of ['onInstalled', 'onStartup']) {
+  test(`${restartEvent} keeps the last checked time after session storage is cleared`, async () => {
+    const original = await harness();
+    await original.add(2501);
+    await original.send({ type: 'account:refresh', accountId: '2501' });
+    const before = (await original.state()).accounts[0].lastCheckedAt;
+    assert.equal(before, '2026-11-27T09:00:00.000Z');
+    await original.send({ type: 'history:clear' });
+    const h = await harness({ local: original.chrome.storage.local.data, initialTime: '2026-11-27T09:10:00Z' });
+    await h.emit(h.chrome.runtime[restartEvent]);
+    assert.equal((await h.state()).accounts[0].lastCheckedAt, before,
+      'Reload must retain the actual earlier check time even without the journal or volatile snapshot');
+    assert.equal(h.requests.length, 0, 'Restoring a displayed timestamp must not call upstream');
+  });
+}
+
+test('a legacy session check time is saved before a second reload loses the session', async () => {
+  const original = await harness();
+  await original.add(2502);
+  await original.send({ type: 'account:refresh', accountId: '2502' });
+  await original.send({ type: 'history:clear' });
+  const local = clone(original.chrome.storage.local.data);
+  delete local['xingchi.accounts.v1'][0].lastCheckedAt;
+  const first = await harness({ local, session: original.chrome.storage.session.data });
+  assert.equal((await first.state()).accounts[0].lastCheckedAt, '2026-11-27T09:00:00.000Z');
+  const second = await harness({ local: first.chrome.storage.local.data });
+  assert.equal((await second.state()).accounts[0].lastCheckedAt, '2026-11-27T09:00:00.000Z');
+  assert.equal(first.requests.length + second.requests.length, 0);
+});
+
+test('a legacy check time is recovered from a verified journal result rather than a newer failure', async () => {
+  let offline = false;
+  const original = await harness({ route: (r) => { if (offline && r.path === '/user/profile') throw new Error('Offline'); } });
+  await original.add(2503);
+  await original.send({ type: 'account:refresh', accountId: '2503' });
+  original.advance(300000); offline = true;
+  assert.equal((await original.send({ type: 'account:refresh', accountId: '2503' })).ok, false);
+  const local = clone(original.chrome.storage.local.data);
+  delete local['xingchi.accounts.v1'][0].lastCheckedAt;
+  const h = await harness({ local, initialTime: '2026-11-27T09:10:00Z' });
+  assert.equal((await h.state()).accounts[0].lastCheckedAt, '2026-11-27T09:00:00.000Z',
+    'Only the older verified result establishes a check time');
+  assert.equal(h.requests.length, 0);
+  await h.send({ type: 'history:clear' });
+  const again = await harness({ local: h.chrome.storage.local.data, initialTime: '2026-11-27T09:15:00Z' });
+  assert.equal((await again.state()).accounts[0].lastCheckedAt, '2026-11-27T09:00:00.000Z');
+});
+
+test('connections and failed requests never manufacture a last checked time after reload', async () => {
+  let offline = false;
+  const original = await harness({ route: (r) => { if (offline && r.path === '/user/profile') throw new Error('Offline'); } });
+  await original.add(2504);
+  offline = true;
+  await original.send({ type: 'account:refresh', accountId: '2504' });
+  const h = await harness({ local: original.chrome.storage.local.data });
+  assert.equal((await h.state()).accounts[0].lastCheckedAt, null);
+  assert.equal(h.requests.length, 0);
+});
+
+test('invalid persisted check times cannot leak into public state or survive metadata cleanup', async () => {
+  const original = await harness(); await original.add(2505);
+  const local = clone(original.chrome.storage.local.data);
+  local['xingchi.accounts.v1'][0].lastCheckedAt = 'synthetic-private-check-time';
+  const h = await harness({ local });
+  const state = await h.state();
+  assert.equal(state.accounts[0].lastCheckedAt, null);
+  assert.ok(!JSON.stringify([state, withoutTokens(h.chrome.storage.local.data)]).includes('synthetic-private-check-time'));
+});
+
 test('a queue snapshot cannot revive a disabled-then-reenabled account until the next run', async () => {
   const gate = deferred();
   let hold = false;
@@ -872,6 +1076,1072 @@ test('a failed manual refresh reports failure to the popup instead of a success 
   assert.equal(result.error.code, 'LOGIN_EXPIRED');
 });
 
+test('event balance refresh reads and publishes the profile immediately after checkin', async () => {
+  const h = await harness({ route: (request, { profiles }) => {
+    if (request.path === '/user/checkin' && request.method === 'POST') profiles.get(request.token).balance = 25;
+  } });
+  await h.add(2701); await h.enable('2701'); h.requests.length = 0; h.broadcasts.length = 0;
+  assert.equal((await h.send({ type: 'checkin:run', accountId: '2701' })).ok, true);
+  const account = (await h.state()).accounts[0];
+  assert.equal(account.dashboard.profile.balance, 25);
+  assert.equal(h.chrome.storage.local.data['xingchi.accounts.v1'][0].balance, 25);
+  const post = h.requests.findIndex((request) => request.method === 'POST');
+  assert.equal(h.requests[post + 1].path, '/user/profile');
+  assert.ok(h.broadcasts.some(({ state }) => state?.accounts[0]?.busy && state.accounts[0].dashboard?.profile?.balance === 25));
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 1);
+});
+
+test('event balance refresh publishes every draw rather than waiting until all spins finish', async () => {
+  const h = await harness({ route: (request, { profiles }) => {
+    if (request.path === '/lottery/draw' && request.method === 'POST') profiles.get(request.token).balance += 100;
+  } });
+  await h.add(2702);
+  await h.send({ type: 'account:automation', accountId: '2702', spinEnabled: true });
+  h.requests.length = 0; h.broadcasts.length = 0;
+  await h.send({ type: 'automation:wake' }); const after = await h.idle();
+  assert.equal(after.accounts[0].dashboard.profile.balance, 210);
+  for (const balance of [110, 210]) assert.ok(h.broadcasts.some(({ state }) => state?.accounts[0]?.busy && state.accounts[0].dashboard?.profile?.balance === balance));
+  assert.equal(h.requests.filter((request) => request.path === '/lottery/draw').length, 2);
+});
+
+test('event balance refresh publishes every opened box using the verified profile', async () => {
+  let boxes = 2;
+  const h = await harness({ route: (request, { profiles }) => {
+    if (request.path === '/lottery/blind-box') return response({ enabled: true, available: boxes });
+    if (request.path === '/lottery/blind-box/open') {
+      profiles.get(request.token).balance += 5;
+      return response({ available: --boxes, reward_value: 999999 });
+    }
+  } });
+  await h.add(2703);
+  await h.send({ type: 'account:automation', accountId: '2703', blindBoxEnabled: true });
+  h.broadcasts.length = 0;
+  await h.send({ type: 'automation:wake' }); const after = await h.idle();
+  assert.equal(after.accounts[0].dashboard.profile.balance, 20, 'The profile, not a prize amount, supplies the displayed balance');
+  for (const balance of [15, 20]) assert.ok(h.broadcasts.some(({ state }) => state?.accounts[0]?.busy && state.accounts[0].dashboard?.profile?.balance === balance));
+});
+
+test('event balance refresh after a lost draw reply keeps the unresolved intent and never replays the draw', async () => {
+  const h = await harness({ route: (request, { profiles }) => {
+    if (request.path === '/lottery/draw') {
+      profiles.get(request.token).balance += 100;
+      throw new Error('Lost reply');
+    }
+  } });
+  await h.add(2704);
+  await h.send({ type: 'account:automation', accountId: '2704', spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); const after = await h.idle();
+  assert.equal(after.accounts[0].dashboard.profile.balance, 110);
+  assert.equal(after.accounts[0].spinPending, true);
+  assert.equal(after.accounts[0].error.code, 'SPIN_UNCERTAIN');
+  const unresolved = after.accounts[0];
+  h.profiles.get('synthetic-token-2704').balance = 120;
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  const refreshed = (await h.state()).accounts[0];
+  assert.equal(refreshed.dashboard.profile.balance, 120);
+  for (const field of ['lastResult', 'error', 'lastSpinResult', 'spinPending', 'lastCheckedAt', 'usageCheckedAt']) assert.deepEqual(refreshed[field], unresolved[field], field);
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((request) => request.path === '/lottery/draw').length, 1);
+});
+
+test('event balance refresh failure cannot replace a confirmed checkin result or cause another POST', async () => {
+  let posted = false;
+  const h = await harness({ route: (request, { profiles }) => {
+    if (request.path === '/user/checkin' && request.method === 'POST') { posted = true; profiles.get(request.token).balance = 25; }
+    if (posted && request.path === '/user/profile') throw new Error('Balance offline');
+  } });
+  await h.add(2705); await h.enable('2705');
+  const result = await h.send({ type: 'checkin:run', accountId: '2705' });
+  assert.equal(result.ok, true);
+  const after = (await h.state()).accounts[0];
+  assert.equal(after.lastResult.kind, 'claimed');
+  assert.equal(after.dashboard.profile.balance, 10);
+  assert.equal(after.dashboard.errors?.profile?.code, 'REQUEST_FAILED');
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 1);
+});
+
+const balanceSiteEvent = (overrides = {}) => ({
+  url: 'https://xingchiapi.com/api/v1/user/profile', initiator: 'https://xingchiapi.com',
+  tabId: 8, statusCode: 200, method: 'GET', ...overrides,
+});
+
+test('Start All reserves one queue behind passive balance reads and retains the trailing event', async () => {
+  const entered = deferred(); const release = deferred(); let hold = false; let held = false;
+  const h = await harness({ route: async (request, { profiles }) => {
+    if (hold && !held && request.path === '/user/profile') {
+      held = true; const old = clone(profiles.get(request.token)); entered.resolve();
+      await release.promise; return response(old);
+    }
+  } });
+  const first = await h.add(2740); const second = await h.add(2741);
+  await h.enable(first.id); await h.enable(second.id);
+  h.requests.length = 0; hold = true;
+  const trigger = () => { for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent()); };
+  trigger(); await entered.promise;
+  const busy = (await h.state()).accounts[0];
+  try {
+    assert.equal(busy.busy, true);
+    assert.equal(busy.busyKind, 'balance', 'UI must distinguish the passive read from action work');
+    const starts = await Promise.all([h.send({ type: 'queue:start' }), h.send({ type: 'queue:start' })]);
+    assert.ok(starts.every((result) => result.ok), 'Both clicks must acknowledge the same queue');
+    assert.equal((await h.state()).queue.running, true, 'Reserve the queue before the profile reply');
+    assert.equal(h.requests.length, 1, 'No overlapping GET or POST while the profile is held');
+    h.profiles.get(first.token).balance = 57;
+    trigger();
+  } finally { release.resolve(); }
+  await h.idle();
+  for (let turn = 0; turn < 8; turn++) await tick();
+  const after = await h.idle();
+  assert.deepEqual(h.requests.filter((request) => request.method === 'POST').map((request) => request.token), [first.token, second.token]);
+  assert.equal(after.accounts[0].dashboard.profile.balance, 57);
+  assert.ok(after.accounts.every((account) => !account.busy && account.busyKind === null));
+  assert.equal(h.requests.filter((request) => request.path === '/user/profile').length, 8, 'Initial and trailing balance passes plus before/after each checkin');
+  assert.ok(h.chrome.storage.local.data['xingchi.accounts.v1'].every((account) => !Object.hasOwn(account, 'busyKind')));
+});
+
+for (const action of ['queue:stop', 'account:remove', 'account:toggle']) {
+  test(`Start All waiting behind a balance read honors ${action} before any POST`, async () => {
+    const entered = deferred(); const release = deferred(); let hold = false; let held = false;
+    const h = await harness({ route: async (request) => {
+      if (hold && !held && request.path === '/user/profile') { held = true; entered.resolve(); await release.promise; }
+    } });
+    const account = await h.add(2742); await h.enable(account.id);
+    h.requests.length = 0; hold = true;
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+    await entered.promise;
+    try {
+      assert.equal((await h.send({ type: 'queue:start' })).ok, true, 'The start must be accepted during the passive read');
+      assert.equal((await h.state()).queue.running, true);
+      assert.equal((await h.send({ type: action, accountId: account.id, enabled: false })).ok, true);
+    } finally { release.resolve(); }
+    const after = await h.idle();
+    assert.equal(h.requests.filter((request) => request.method === 'POST').length, 0);
+    assert.equal(after.queue.running, false);
+    assert.equal(after.queue.stopping, false);
+    assert.ok(after.accounts.every((item) => !item.busy && item.busyKind === null));
+  });
+}
+
+test('Start All keeps the BUSY guard for a manual full refresh', async () => {
+  const entered = deferred(); const release = deferred(); let hold = false;
+  const h = await harness({ route: async (request) => {
+    if (hold && request.path === '/user/profile') { entered.resolve(); await release.promise; }
+  } });
+  const account = await h.add(2743); await h.enable(account.id);
+  h.requests.length = 0; hold = true;
+  const refresh = h.send({ type: 'account:refresh', accountId: account.id });
+  await entered.promise;
+  try {
+    assert.equal((await h.state()).accounts[0].busyKind, 'refresh');
+    const start = await h.send({ type: 'queue:start' });
+    assert.equal(start.ok, false);
+    assert.equal(start.error.code, 'BUSY');
+  } finally { release.resolve(); await refresh; }
+  await h.idle();
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 0);
+});
+
+test('website balance event fills missing balances for saved disabled accounts using only profile GETs', async () => {
+  const h = await harness();
+  const first = await h.add(2710); const second = await h.add(2711);
+  h.profiles.get(first.token).balance = 0; h.profiles.get(second.token).balance = 42;
+  h.requests.length = 0;
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  const after = await h.state();
+  assert.deepEqual(after.accounts.map((account) => account.dashboard?.profile?.balance), [0, 42]);
+  assert.ok(h.requests.length >= 2);
+  assert.ok(h.requests.every((request) => request.method === 'GET' && request.path === '/user/profile'));
+  assert.ok(after.accounts.every((account) => account.lastCheckedAt === null && account.enabled === false && account.spinEnabled === false));
+  assert.equal(after.queue.running, false);
+});
+
+test('website balance event preserves completion, usage freshness and the unresolved action outcome', async () => {
+  const original = await harness();
+  const account = await original.add(2712);
+  await original.send({ type: 'account:refresh', accountId: account.id });
+  const local = clone(original.chrome.storage.local.data);
+  const meta = local['xingchi.accounts.v1'][0];
+  meta.spinPending = { tickets: 2, draws: 1, used: 0, resetAt: null, at: Date.parse('2026-11-27T09:00:00Z') };
+  meta.checkinDoneUntil = Date.parse('2026-11-27T16:00:30Z');
+  const h = await harness({ local, session: original.chrome.storage.session.data });
+  const before = (await h.state()).accounts[0];
+  h.profiles.set(account.token, { id: 2712, balance: 87 });
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/user/aff/transfer', method: 'POST' }));
+  const after = (await h.state()).accounts[0];
+  assert.equal(after.dashboard.profile.balance, 87);
+  for (const field of ['lastCheckedAt', 'usageCheckedAt', 'lastResult', 'error', 'spinPending']) assert.deepEqual(after[field], before[field], field);
+  assert.deepEqual(h.chrome.storage.local.data['xingchi.accounts.v1'][0].spinPending, meta.spinPending);
+  assert.equal(h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinDoneUntil, meta.checkinDoneUntil);
+  assert.ok(h.requests.every((request) => request.method === 'GET' && request.path === '/user/profile'));
+});
+
+test('website balance events reject untrusted metadata before any profile request', async () => {
+  const h = await harness(); await h.add(2713); h.requests.length = 0;
+  for (const invalid of [
+    { initiator: 'chrome-extension://synthetic-extension' }, { initiator: 'https://evil.invalid' },
+    { initiator: undefined }, { tabId: -1 }, { tabId: undefined }, { tabId: '8' },
+    { statusCode: 401 }, { statusCode: 500 }, { method: undefined }, { method: 'POST' },
+    { url: 'https://evil.invalid/api/v1/user/profile' }, { url: 'https://xingchiapi.com/api/v1/keys' },
+  ]) await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent(invalid));
+  assert.equal(h.requests.length, 0);
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  assert.equal((await h.state()).accounts[0].dashboard?.profile?.balance, 10);
+});
+
+test('website balance events coalesce a burst and retain a later event during an old profile response', async () => {
+  const entered = deferred(); const release = deferred();
+  let hold = false; let held = false;
+  const h = await harness({ route: async (request, { profiles }) => {
+    if (hold && !held && request.path === '/user/profile') {
+      held = true; const old = clone(profiles.get(request.token)); entered.resolve();
+      await release.promise; return response(old);
+    }
+  } });
+  const account = await h.add(2714);
+  h.profiles.get(account.token).balance = 11;
+  h.requests.length = 0; hold = true;
+  const trigger = () => { for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent()); };
+  for (let index = 0; index < 10; index++) trigger();
+  for (let index = 0; index < 30 && !held; index++) await tick();
+  assert.equal(held, true, 'The event must start a profile read');
+  await entered.promise;
+  h.profiles.get(account.token).balance = 22; trigger();
+  release.resolve();
+  for (let index = 0; index < 60; index++) {
+    await tick();
+    if ((await h.state()).accounts[0].dashboard?.profile?.balance === 22) break;
+  }
+  assert.equal((await h.state()).accounts[0].dashboard?.profile?.balance, 22);
+  assert.ok(h.requests.length <= 2, `One burst and its trailing change should coalesce, got ${h.requests.length}`);
+  assert.ok(h.requests.every((request) => request.method === 'GET' && request.path === '/user/profile'));
+});
+
+test('website balance event GET failure keeps the prior balance and previous action result', async () => {
+  let offline = false;
+  const h = await harness({ route: (request) => { if (offline && request.path === '/user/profile') throw new Error('Offline'); } });
+  await h.add(2715);
+  await h.send({ type: 'account:refresh', accountId: '2715' });
+  const before = (await h.state()).accounts[0];
+  offline = true; h.requests.length = 0;
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  const after = (await h.state()).accounts[0];
+  assert.equal(h.requests.length, 1);
+  assert.equal(after.dashboard.profile.balance, 10);
+  assert.equal(after.dashboard.errors?.profile?.code, 'REQUEST_FAILED');
+  for (const field of ['lastCheckedAt', 'usageCheckedAt', 'lastResult', 'error']) assert.deepEqual(after[field], before[field], field);
+});
+
+test('website balance event never revives a removed account after its profile GET finishes', async () => {
+  const release = deferred(); let hold = false; let held = false;
+  const h = await harness({ route: async (request) => { if (hold && request.path === '/user/profile') { held = true; await release.promise; } } });
+  await h.add(2716); h.requests.length = 0; hold = true;
+  for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+  for (let index = 0; index < 30 && !held; index++) await tick();
+  assert.equal(held, true);
+  await h.send({ type: 'account:remove', accountId: '2716' });
+  release.resolve(); await h.idle();
+  assert.deepEqual((await h.state()).accounts, []);
+  assert.deepEqual(h.chrome.storage.local.data['xingchi.accounts.v1'], []);
+  assert.ok(h.requests.every((request) => request.method === 'GET'));
+});
+
+test('event balance profile timeout preserves the confirmed checkin and its completion checkpoint', async () => {
+  let posted = false;
+  const h = await harness({ timeoutRequests: true, route: (request, { options }) => {
+    if (request.path === '/user/checkin' && request.method === 'POST') posted = true;
+    if (posted && request.path === '/user/profile') return new Promise((resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('Balance timeout')), { once: true });
+    });
+  } });
+  await h.add(2720); await h.enable('2720');
+  assert.equal((await h.send({ type: 'checkin:run', accountId: '2720' })).ok, true);
+  const account = (await h.state()).accounts[0];
+  assert.equal(account.lastResult.kind, 'claimed');
+  assert.equal(account.dashboard.errors?.profile?.code, 'TIMEOUT');
+  assert.ok(h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinDoneUntil > Date.parse('2026-11-27T09:00:00Z'));
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 1);
+});
+
+test('event balance reads after a timed out draw without clearing its unresolved intent', async () => {
+  const h = await harness({ timeoutRequests: true, route: (request, { profiles, options }) => {
+    if (request.path === '/lottery/draw') {
+      profiles.get(request.token).balance = 75;
+      return new Promise((resolve, reject) => options.signal.addEventListener('abort', () => reject(new Error('Draw timeout')), { once: true }));
+    }
+  } });
+  await h.add(2721);
+  await h.send({ type: 'account:automation', accountId: '2721', spinEnabled: true });
+  await h.send({ type: 'automation:wake' });
+  const account = (await h.idle()).accounts[0];
+  assert.equal(account.dashboard.profile.balance, 75);
+  assert.equal(account.spinPending, true);
+  assert.equal(account.error.code, 'SPIN_UNCERTAIN');
+  assert.equal(h.requests.filter((request) => request.path === '/lottery/draw').length, 1);
+});
+
+for (const action of ['queue:stop', 'account:remove', 'account:toggle', 'reconnect']) {
+  test(`website balance delayed renewal cannot save or retry after ${action}`, async () => {
+    const release = deferred(); let renew = false; let held = false;
+    const h = await harness({ route: async (request) => {
+      if (renew && request.path === '/user/profile' && request.token === 'synthetic-token-2722') return response(null, 401);
+      if (request.path === '/auth/refresh') {
+        held = true; await release.promise;
+        return response({ access_token: 'synthetic-token-2722-late', refresh_token: 'synthetic-refresh-2722-late' });
+      }
+    } });
+    const account = await h.add(2722, 'synthetic-token-2722', undefined, false, 'synthetic-refresh-2722');
+    h.profiles.set('synthetic-token-2722-late', { id: 2722, balance: 999 });
+    renew = true; h.requests.length = 0;
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+    for (let index = 0; index < 30 && !held; index++) await tick();
+    assert.equal(held, true);
+    if (action === 'reconnect') {
+      h.profiles.set('synthetic-token-2722-user', { id: 2722, balance: 55 });
+      await h.send({ type: 'account:add' });
+      const tab = [...h.tabs.values()].at(-1);
+      tab.token = 'synthetic-token-2722-user'; tab.refreshToken = 'synthetic-refresh-2722-user';
+      assert.equal((await h.send({ type: 'account:capture' })).ok, true);
+      assert.equal((await h.send({ type: 'account:confirm', accountId: account.id })).ok, true);
+    } else assert.equal((await h.send({ type: action, accountId: account.id, enabled: false })).ok, true);
+    const atCancel = h.requests.length;
+    release.resolve();
+    for (let index = 0; index < 30; index++) await tick();
+    const after = await h.state();
+    assert.equal(h.requests.length, atCancel, 'No verification or retry may follow the cancelled renewal');
+    if (action === 'account:remove') {
+      assert.equal(h.chrome.storage.local.data[tokenKey(account.id)], undefined);
+      assert.equal(h.chrome.storage.local.data['xingchi.refresh.2722'], undefined);
+      assert.deepEqual(after.accounts, []);
+    } else {
+      assert.equal(h.chrome.storage.local.data[tokenKey(account.id)], action === 'reconnect' ? 'synthetic-token-2722-user' : account.token);
+      assert.equal(h.chrome.storage.local.data['xingchi.refresh.2722'], action === 'reconnect' ? 'synthetic-refresh-2722-user' : 'synthetic-refresh-2722');
+      assert.equal(after.accounts[0].status, 'ready');
+      assert.equal(after.accounts[0].busy, false);
+    }
+  });
+}
+
+test('website balance stop cancels the batch between accounts and drops a trailing event', async () => {
+  const release = deferred(); let hold = false; let held = false;
+  const h = await harness({ route: async (request) => {
+    if (hold && request.path === '/user/profile') { held = true; await release.promise; }
+  } });
+  await h.add(2723); await h.add(2724); h.requests.length = 0; hold = true;
+  const trigger = () => { for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent()); };
+  trigger();
+  for (let index = 0; index < 30 && !held; index++) await tick();
+  assert.equal(held, true); trigger();
+  await h.send({ type: 'queue:stop' }); release.resolve();
+  for (let index = 0; index < 30; index++) await tick();
+  const after = await h.state();
+  assert.equal(h.requests.length, 1);
+  assert.ok(after.accounts.every((account) => !account.busy));
+  assert.equal(after.queue.stopping, false);
+});
+
+for (const action of ['queue:stop', 'account:remove']) {
+  test(`website balance rolls back a renewal credential write interrupted by ${action}`, async () => {
+    let renew = false; let saving = false; let renewalSignal;
+    const release = deferred();
+    const h = await harness({ route: (request, { options }) => {
+      if (renew && request.path === '/user/profile' && request.token === 'synthetic-token-2725') return response(null, 401);
+      if (request.path === '/auth/refresh') {
+        renewalSignal = options.signal;
+        return response({ access_token: 'synthetic-token-2725-new', refresh_token: 'synthetic-refresh-2725-new' });
+      }
+    } });
+    const account = await h.add(2725, 'synthetic-token-2725', undefined, false, 'synthetic-refresh-2725');
+    h.profiles.set('synthetic-token-2725-new', { id: 2725, balance: 95 });
+    const originalSet = h.chrome.storage.local.set;
+    h.chrome.storage.local.set = async (values) => {
+      if (values[tokenKey(account.id)] === 'synthetic-token-2725-new') { saving = true; await release.promise; }
+      return originalSet(values);
+    };
+    renew = true;
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+    for (let index = 0; index < 30 && !saving; index++) await tick();
+    assert.equal(saving, true);
+    const cancel = h.send({ type: action, accountId: account.id });
+    for (let index = 0; index < 30 && !renewalSignal.aborted; index++) await tick();
+    assert.equal(renewalSignal.aborted, true);
+    release.resolve(); assert.equal((await cancel).ok, true); await h.idle();
+    assert.equal(h.chrome.storage.local.data[tokenKey(account.id)], action === 'account:remove' ? undefined : account.token);
+    assert.equal(h.chrome.storage.local.data['xingchi.refresh.2725'], action === 'account:remove' ? undefined : 'synthetic-refresh-2725');
+    assert.equal(h.requests.filter((request) => request.token === 'synthetic-token-2725-new').length, 1, 'Only the pre-save identity verification uses the renewed token');
+  });
+}
+
+test('website balance renews a valid saved session without running automation or changing the prior outcome', async () => {
+  let renew = false;
+  const h = await harness({ route: (request) => {
+    if (renew && request.path === '/user/profile' && request.token === 'synthetic-token-2726') return response(null, 401);
+    if (request.path === '/auth/refresh') return response({ access_token: 'synthetic-token-2726-new', refresh_token: 'synthetic-refresh-2726-new' });
+  } });
+  await h.add(2726, 'synthetic-token-2726', undefined, false, 'synthetic-refresh-2726');
+  await h.send({ type: 'account:refresh', accountId: '2726' });
+  const before = (await h.state()).accounts[0];
+  h.profiles.set('synthetic-token-2726-new', { id: 2726, balance: -2 });
+  renew = true; h.requests.length = 0;
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  const after = (await h.state()).accounts[0];
+  assert.equal(after.dashboard.profile.balance, -2);
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.2726'], 'synthetic-refresh-2726-new');
+  for (const field of ['lastResult', 'error', 'lastCheckedAt', 'usageCheckedAt']) assert.deepEqual(after[field], before[field], field);
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 1);
+  assert.ok(h.requests.every((request) => request.path === '/user/profile' || request.path === '/auth/refresh'));
+  assert.ok(!JSON.stringify([after, h.broadcasts]).includes('synthetic-refresh-2726-new'));
+});
+
+test('website balance identity failure invalidates only that saved account and continues the batch', async () => {
+  const h = await harness();
+  const first = await h.add(2727); const second = await h.add(2728);
+  h.profiles.set(first.token, { id: 9999, balance: 9999 });
+  h.profiles.get(second.token).balance = 43;
+  h.requests.length = 0;
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  const after = await h.state();
+  assert.equal(after.accounts[0].status, 'identity-mismatch');
+  assert.equal(after.accounts[0].dashboard, null);
+  assert.equal(h.chrome.storage.local.data[tokenKey(first.id)], undefined);
+  assert.equal(h.chrome.storage.local.data['xingchi.accounts.v1'][0].balance, null);
+  assert.equal(after.accounts[1].status, 'ready');
+  assert.equal(after.accounts[1].dashboard.profile.balance, 43);
+  assert.equal(h.chrome.storage.local.data[tokenKey(second.id)], second.token);
+  assert.ok(h.requests.every((request) => request.path === '/user/profile' && request.method === 'GET'));
+});
+
+test('website balance error survives worker recovery and clears after a successful event without changing full-check time', async () => {
+  let offline = false;
+  const original = await harness({ route: (request) => { if (offline && request.path === '/user/profile') throw new Error('Offline'); } });
+  const account = await original.add(2729);
+  await original.send({ type: 'account:refresh', accountId: account.id });
+  offline = true;
+  await original.emit(original.chrome.webRequest.onCompleted, balanceSiteEvent());
+  const before = (await original.state()).accounts[0];
+  const h = await harness({ local: original.chrome.storage.local.data, session: original.chrome.storage.session.data });
+  assert.equal((await h.state()).accounts[0].dashboard.errors.profile.code, 'REQUEST_FAILED');
+  assert.equal(h.requests.length, 0);
+  h.profiles.set(account.token, { id: 2729, balance: 80 });
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  const after = (await h.state()).accounts[0];
+  assert.equal(after.dashboard.errors.profile, undefined);
+  assert.equal(after.dashboard.profile.balance, 80);
+  assert.equal(after.lastCheckedAt, before.lastCheckedAt);
+});
+
+test('website balance follows the auth user read after payment rather than repeated pending-order probes', async () => {
+  const h = await harness(); const account = await h.add(2730); h.requests.length = 0;
+  for (const path of ['/payment/orders/verify', '/payment/public/orders/verify', '/payment/public/orders/resolve']) {
+    await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent({ url: `https://xingchiapi.com/api/v1${path}`, method: 'POST' }));
+  }
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/payment/orders/1' }));
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/usage/stats?period=today' }));
+  assert.equal(h.requests.length, 0, 'Pending payment/usage probes do not amplify into all-account reads');
+  h.profiles.get(account.token).balance = 105;
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/auth/me' }));
+  assert.equal((await h.state()).accounts[0].dashboard?.profile?.balance, 105);
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.requests[0].path, '/user/profile');
+  assert.equal(h.requests[0].method, 'GET');
+});
+
+test('website balance recovery resolves a low-balance incident without changing the full-check timestamp', async () => {
+  const h = await harness({ notificationsGranted: true });
+  const account = await h.add(2731);
+  await h.send({ type: 'alerts:configure', desktop: true, lowBalance: 20, quietStart: 0, quietEnd: 0 });
+  await h.send({ type: 'account:refresh', accountId: account.id });
+  const checkedAt = (await h.state()).accounts[0].lastCheckedAt;
+  assert.equal(h.notices.length, 1);
+  h.profiles.get(account.token).balance = 25;
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  assert.equal((await h.state()).accounts[0].lastCheckedAt, checkedAt);
+  assert.equal(h.chrome.storage.local.data['xingchi.insights.v1'].notified[account.id], undefined, 'A fresh verified balance above the threshold resolves the incident');
+  h.profiles.get(account.token).balance = 5;
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  assert.equal(h.notices.length, 1, 'New balance events still respect the notification cooldown');
+  h.advance(5 * 60000);
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  assert.equal(h.notices.length, 2);
+});
+
+for (const action of ['queue:stop', 'account:toggle']) {
+  test(`event balance cancellation after checkin prevents later stage requests for ${action}`, async () => {
+    const release = deferred(); let posted = false; let held = false;
+    const h = await harness({ route: async (request) => {
+      if (request.path === '/user/checkin' && request.method === 'POST') posted = true;
+      if (posted && !held && request.path === '/user/profile') { held = true; await release.promise; }
+    } });
+    const account = await h.add(2732);
+    await h.enable(account.id);
+    await h.send({ type: 'account:automation', accountId: account.id, spinEnabled: true, blindBoxEnabled: true });
+    h.requests.length = 0;
+    await h.send({ type: 'automation:wake' });
+    for (let index = 0; index < 30 && !held; index++) await tick();
+    assert.equal(held, true);
+    assert.equal((await h.send({ type: action, accountId: account.id, enabled: false })).ok, true);
+    const beforeRelease = h.requests.length;
+    release.resolve(); await h.idle();
+    assert.equal(h.requests.length, beforeRelease, 'A cancelled post-action profile read cannot launch lottery/box reads or auth renewal');
+    assert.equal(h.requests.filter((request) => request.method === 'POST').length, 1);
+    assert.ok(h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinPendingUntil > 0, 'The already-sent checkin remains protected from replay');
+  });
+}
+
+test('completed accounts are skipped before profile requests and busy broadcasts on later wakes', async () => {
+  const h = await harness();
+  for (const id of [2401, 2402, 2403]) {
+    await h.add(id, undefined, undefined, true);
+    h.claimed.set(`synthetic-token-${id}`, true);
+    h.lottery.set(`synthetic-token-${id}`, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+  }
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  h.requests.length = 0; h.broadcasts.length = 0;
+  await h.state(); // Reopening the popup only reads this snapshot.
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.length, 0, 'Completed accounts must not be verified again');
+  assert.ok(h.broadcasts.every(({ state }) => !state?.queue.running && !state?.accounts.some((a) => a.busy)));
+  await h.add(2404, undefined, undefined, true);
+  h.requests.length = 0;
+  await h.send({ type: 'queue:start' }); await h.idle();
+  assert.ok(h.requests.length > 0);
+  assert.ok(h.requests.filter((r) => r.path === '/user/checkin').every((r) => r.token === 'synthetic-token-2404'), 'Confirmed checkins remain skipped during explicit ticket rechecks');
+  for (const id of [2401, 2402, 2403]) {
+    assert.ok(h.requests.some((r) => r.path === '/lottery' && r.token === `synthetic-token-${id}`), 'An explicit start can discover newly granted tickets');
+  }
+});
+
+for (const keepSession of [true, false]) {
+  test(`completion checkpoints survive ${keepSession ? 'worker' : 'browser'} recovery without a new verification`, async () => {
+    const original = await harness();
+    await original.add(2405, undefined, undefined, true);
+    original.lottery.set('synthetic-token-2405', { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+    await original.send({ type: 'automation:wake' }); await original.idle();
+    const restored = await harness({ local: original.chrome.storage.local.data,
+      session: keepSession ? original.chrome.storage.session.data : {} });
+    restored.profiles.set('synthetic-token-2405', { id: 2405 });
+    await restored.emit(restored.chrome.runtime.onStartup);
+    const state = await restored.state();
+    assert.equal(restored.requests.length, 0, 'A same-day restart must keep completed accounts idle');
+    assert.equal(state.accounts[0].dashboard.checkin.claimed_today, true, 'The completed state remains visible');
+  });
+}
+
+test('a persisted completion keeps the server reset alarm after a full browser restart', async () => {
+  const original = await harness({ route: (r) => r.path === '/user/checkin'
+    ? response({ enabled: true, claimed_today: true, next_reset_at: '2026-11-27T10:00:00Z' }) : undefined });
+  await original.add(2414); await original.enable('2414');
+  await original.send({ type: 'automation:wake' }); await original.idle();
+  const h = await harness({ local: original.chrome.storage.local.data, initialTime: '2026-11-27T09:05:00Z' });
+  await h.state();
+  assert.equal(h.alarms.get('xingchi.reset').when, Date.parse('2026-11-27T10:00:30Z'));
+  h.profiles.set('synthetic-token-2414', { id: 2414 });
+  h.setTime('2026-11-27T10:00:31Z');
+  await h.emit(h.chrome.alarms.onAlarm, { name: 'xingchi.reset' });
+  assert.equal(h.requests.filter((r) => r.path === '/user/checkin' && r.method === 'POST').length, 1);
+});
+
+test('completion checkpoints expire at reset and allow the next daily checkin and new tickets', async () => {
+  const h = await harness({ initialTime: '2026-11-27T15:59:00Z' });
+  await h.add(2406, undefined, undefined, true);
+  h.claimed.set('synthetic-token-2406', true);
+  h.lottery.set('synthetic-token-2406', { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  h.requests.length = 0;
+  h.setTime('2026-11-27T16:00:31Z');
+  h.claimed.set('synthetic-token-2406', false);
+  h.lottery.set('synthetic-token-2406', { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+  await h.emit(h.chrome.alarms.onAlarm, { name: 'xingchi.reset' });
+  assert.deepEqual(h.requests.filter((r) => r.method === 'POST').map((r) => r.path), ['/user/checkin', '/lottery/draw']);
+  h.requests.length = 0;
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.length, 0, 'The new day is cached only after verified completion');
+});
+
+test('manual Start All rechecks cached empty tickets without repeating a confirmed checkin', async () => {
+  const h = await harness();
+  const account = await h.add(2752, undefined, undefined, true);
+  h.claimed.set(account.token, true);
+  h.lottery.set(account.token, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  const doneUntil = h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinDoneUntil;
+  h.lottery.set(account.token, { enabled: true, available_tickets: 2, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+  h.requests.length = 0;
+  await Promise.all([h.send({ type: 'queue:start' }), h.send({ type: 'queue:start' })]);
+  const after = await h.idle();
+  assert.equal(h.requests.filter((request) => request.path === '/lottery/draw').length, 2, 'An explicit start must discover tickets granted after the cached empty response');
+  assert.equal(h.requests.filter((request) => request.path === '/user/checkin').length, 0);
+  assert.equal(after.accounts[0].dashboard.lottery.available_tickets, 0);
+  assert.equal(after.accounts[0].spinPending, false);
+  assert.equal(h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinDoneUntil, doneUntil);
+  h.requests.length = 0;
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.length, 0, 'Background wakes still skip completed accounts');
+});
+
+for (const trigger of ['lottery', 'checkin', 'navigation', 'ticket alarm']) {
+  test(`a ${trigger} ticket signal reserves automation during a passive balance read`, async () => {
+    const entered = deferred(); const release = deferred(); let hold = false; let held = false;
+    const h = await harness({ route: async (request) => {
+      if (hold && !held && request.path === '/user/profile') {
+        held = true; entered.resolve(); await release.promise;
+      }
+    } });
+    const account = await h.add(2750, undefined, undefined, true);
+    h.claimed.set(account.token, true);
+    h.lottery.set(account.token, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+    await h.send({ type: 'automation:wake' }); await h.idle();
+    const doneUntil = h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinDoneUntil;
+    h.requests.length = 0; hold = true;
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+    await entered.promise;
+    h.lottery.set(account.token, { enabled: true, available_tickets: 2, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+    try {
+      if (trigger === 'navigation') {
+        for (const listener of h.chrome.tabs.onUpdated.listeners) listener(8, { status: 'complete' }, { url: 'https://xingchiapi.com/dashboard' });
+      } else if (trigger === 'ticket alarm') {
+        for (const listener of h.chrome.alarms.onAlarm.listeners) listener({ name: 'xingchi.tickets' });
+      } else {
+        for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent({
+          url: `https://xingchiapi.com/api/v1/${trigger === 'lottery' ? 'lottery' : 'user/checkin'}`,
+        }));
+      }
+      for (let turn = 0; turn < 8; turn++) await tick();
+      assert.equal((await h.state()).queue.running, true, 'A verified source ticket signal must join the scheduler before balances drain');
+      assert.equal(h.requests.length, 1, 'The active profile read still owns the network lock');
+    } finally { release.resolve(); }
+    const after = await h.idle();
+    assert.equal(h.requests.filter((request) => request.path === '/lottery/draw').length, 2);
+    assert.equal(h.requests.filter((request) => request.path === '/user/checkin').length, 0, 'Keep the confirmed daily checkin checkpoint');
+    assert.equal(after.accounts[0].dashboard.lottery.available_tickets, 0);
+    assert.equal(after.accounts[0].spinPending, false);
+    assert.equal(h.chrome.storage.local.data['xingchi.accounts.v1'][0].checkinDoneUntil, doneUntil);
+    assert.equal(h.alarms.has('xingchi.tickets'), false, 'Do not defer a ticket event merely because a balance job is busy');
+  });
+}
+
+test('source ticket cooldown joins the scheduler while another balance read is still active', async () => {
+  const entered = deferred(); const release = deferred(); let hold = false; let held = false;
+  const h = await harness({ route: async (request) => {
+    if (hold && !held && request.path === '/user/profile') { held = true; entered.resolve(); await release.promise; }
+  } });
+  const account = await h.add(2751);
+  await h.send({ type: 'account:automation', accountId: account.id, spinEnabled: true });
+  h.lottery.set(account.token, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+  const signal = balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/lottery' });
+  await h.emit(h.chrome.webRequest.onCompleted, signal);
+  h.requests.length = 0; hold = true;
+  for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+  await entered.promise;
+  try {
+    h.lottery.set(account.token, { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(signal);
+    await tick();
+    const alarm = h.alarms.get('xingchi.tickets');
+    assert.ok(alarm, 'Nearby source events keep the existing cooldown');
+    assert.equal((await h.state()).queue.running, false);
+    h.advance(30001);
+    for (const listener of h.chrome.alarms.onAlarm.listeners) listener(alarm);
+    for (let turn = 0; turn < 8; turn++) await tick();
+    assert.equal((await h.state()).queue.running, true, 'A balance job cannot extend the ticket cooldown repeatedly');
+    assert.equal(h.requests.length, 1);
+  } finally { release.resolve(); }
+  await h.idle();
+  assert.equal(h.requests.filter((request) => request.path === '/lottery/draw').length, 1);
+});
+
+for (const action of ['queue:stop', 'account:remove', 'spin off']) {
+  test(`source ticket automation queued behind balances honors ${action}`, async () => {
+    const entered = deferred(); const release = deferred(); let hold = false; let held = false;
+    const h = await harness({ route: async (request) => {
+      if (hold && !held && request.path === '/user/profile') { held = true; entered.resolve(); await release.promise; }
+    } });
+    const account = await h.add(2753);
+    await h.send({ type: 'account:automation', accountId: account.id, spinEnabled: true });
+    h.lottery.set(account.token, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+    await h.send({ type: 'automation:wake' }); await h.idle();
+    h.requests.length = 0; hold = true;
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+    await entered.promise;
+    try {
+      h.lottery.set(account.token, { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+      for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/lottery' }));
+      for (let turn = 0; turn < 8; turn++) await tick();
+      assert.equal((await h.state()).queue.running, true);
+      const command = action === 'spin off' ? { type: 'account:automation', accountId: account.id, spinEnabled: false }
+        : { type: action, accountId: account.id };
+      assert.equal((await h.send(command)).ok, true);
+    } finally { release.resolve(); }
+    const after = await h.idle();
+    assert.equal(h.requests.filter((request) => request.method === 'POST').length, 0);
+    assert.equal(after.queue.stopping, false);
+    assert.equal(h.alarms.has('xingchi.tickets'), false);
+  });
+}
+
+test('source ticket automation progresses before a trailing balance pass can drain', async () => {
+  const firstRead = deferred(); const releaseFirst = deferred(); const secondPass = deferred(); const releaseSecondPass = deferred();
+  let hold = false; let profileReads = 0;
+  const h = await harness({ route: async (request) => {
+    if (!hold || request.path !== '/user/profile') return;
+    profileReads++;
+    if (profileReads === 1) { firstRead.resolve(); await releaseFirst.promise; }
+    if (profileReads === 5) { secondPass.resolve(); await releaseSecondPass.promise; }
+  } });
+  const active = await h.add(2754); const disabled = await h.add(2755);
+  await h.send({ type: 'account:automation', accountId: active.id, spinEnabled: true });
+  h.lottery.set(active.token, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  h.requests.length = 0; hold = true;
+  const balanceSignal = () => { for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent()); };
+  balanceSignal(); await firstRead.promise;
+  try {
+    h.lottery.set(active.token, { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/lottery' }));
+    balanceSignal();
+    for (let turn = 0; turn < 8; turn++) await tick();
+    assert.equal((await h.state()).queue.running, true, 'Reserve ticket work before releasing the current balance job');
+    releaseFirst.resolve();
+    await secondPass.promise;
+    assert.equal(h.requests.filter((request) => request.path === '/lottery/draw' && request.token === active.token).length, 1, 'The ticket job must run before a later balance pass finishes');
+    assert.equal(h.requests.filter((request) => request.path === '/lottery' && request.token === disabled.token).length, 0, 'Spin opt-out stays respected');
+    h.profiles.get(active.token).balance = 88;
+    balanceSignal();
+  } finally { releaseFirst.resolve(); releaseSecondPass.resolve(); }
+  for (let turn = 0; turn < 30; turn++) await tick();
+  const after = await h.idle();
+  assert.equal(after.accounts[0].dashboard.profile.balance, 88, 'The trailing balance event is still processed');
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 1);
+});
+
+test('new ticket rechecks preserve an unresolved spin intent during balance work', async () => {
+  const entered = deferred(); const release = deferred(); let hold = false; let held = false;
+  const h = await harness({ route: async (request) => {
+    if (request.path === '/lottery/draw') throw new Error('Synthetic draw response lost');
+    if (hold && !held && request.path === '/user/profile') { held = true; entered.resolve(); await release.promise; }
+  } });
+  const account = await h.add(2756);
+  await h.send({ type: 'account:automation', accountId: account.id, spinEnabled: true });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  const intent = clone(h.chrome.storage.local.data['xingchi.accounts.v1'][0].spinPending);
+  assert.equal(h.requests.filter((request) => request.path === '/lottery/draw').length, 1);
+  h.requests.length = 0; hold = true;
+  for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+  await entered.promise;
+  try {
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/lottery' }));
+    for (let turn = 0; turn < 8; turn++) await tick();
+    assert.equal((await h.state()).queue.running, true);
+  } finally { release.resolve(); }
+  await h.idle();
+  await h.send({ type: 'queue:start' }); const after = await h.idle();
+  assert.equal(h.requests.filter((request) => request.method === 'POST').length, 0);
+  assert.equal(after.accounts[0].spinPending, true);
+  assert.equal(after.accounts[0].lastSpinResult.kind, 'uncertain');
+  assert.deepEqual(h.chrome.storage.local.data['xingchi.accounts.v1'][0].spinPending, intent);
+});
+
+test('a ticket signal is not lost when a balance batch starts during alarm cleanup', async () => {
+  const entered = deferred(); const release = deferred(); let hold = false; let held = false;
+  const h = await harness({ route: async (request) => {
+    if (hold && !held && request.path === '/user/profile') { held = true; entered.resolve(); await release.promise; }
+  } });
+  const first = await h.add(2757); const second = await h.add(2758);
+  for (const account of [first, second]) {
+    await h.send({ type: 'account:automation', accountId: account.id, spinEnabled: true });
+    h.lottery.set(account.token, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+  }
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  h.requests.length = 0; hold = true;
+  const clearing = deferred(); const releaseClear = deferred(); let delayed = false;
+  const clear = h.chrome.alarms.clear.bind(h.chrome.alarms);
+  h.chrome.alarms.clear = async (name) => {
+    if (name === 'xingchi.tickets' && !delayed) { delayed = true; clearing.resolve(); await releaseClear.promise; }
+    return clear(name);
+  };
+  h.lottery.set(second.token, { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+  try {
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/lottery' }));
+    await clearing.promise;
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+    await entered.promise;
+    releaseClear.resolve();
+    for (let turn = 0; turn < 8; turn++) await tick();
+  } finally { releaseClear.resolve(); release.resolve(); }
+  for (let turn = 0; turn < 20; turn++) await tick();
+  await h.idle();
+  assert.equal(h.requests.filter((request) => request.path === '/lottery/draw' && request.token === second.token).length, 1, 'The observed new ticket cannot disappear between consecutive balance jobs');
+  assert.equal(h.alarms.has('xingchi.tickets'), false);
+});
+
+for (const finishBalanceFirst of [false, true]) {
+  test(`Stop cancels a ticket signal awaiting alarm cleanup with balance ${finishBalanceFirst ? 'drained' : 'in flight'}`, async () => {
+    const entered = deferred(); const release = deferred(); let hold = false; let held = false;
+    const h = await harness({ route: async (request) => {
+      if (hold && !held && request.path === '/user/profile') { held = true; entered.resolve(); await release.promise; }
+    } });
+    const account = await h.add(2759);
+    await h.send({ type: 'account:automation', accountId: account.id, spinEnabled: true });
+    h.lottery.set(account.token, { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 0, remaining_today: 10 });
+    h.requests.length = 0; hold = true;
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+    await entered.promise;
+    const clearing = deferred(); const releaseClear = deferred(); let delayed = false;
+    const clear = h.chrome.alarms.clear.bind(h.chrome.alarms);
+    h.chrome.alarms.clear = async (name) => {
+      if (name === 'xingchi.tickets' && !delayed) { delayed = true; clearing.resolve(); await releaseClear.promise; }
+      return clear(name);
+    };
+    try {
+      for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/lottery' }));
+      await clearing.promise;
+      assert.equal((await h.send({ type: 'queue:stop' })).ok, true);
+      if (finishBalanceFirst) { release.resolve(); await h.idle(); }
+      releaseClear.resolve();
+      for (let turn = 0; turn < 8; turn++) await tick();
+    } finally { releaseClear.resolve(); release.resolve(); }
+    const after = await h.idle();
+    assert.equal(h.requests.length, 1, 'A signal received before Stop cannot create a fresh generation after its await');
+    assert.equal(h.requests.filter((request) => request.method === 'POST').length, 0);
+    assert.equal(after.queue.running, false);
+    assert.equal(after.queue.stopping, false);
+  });
+}
+
+test('Stop while the queue is idle cancels a ticket wake still awaiting alarm cleanup', async () => {
+  const h = await harness(); const account = await h.add(2760);
+  await h.send({ type: 'account:automation', accountId: account.id, spinEnabled: true });
+  h.requests.length = 0;
+  const clearing = deferred(); const releaseClear = deferred(); let delayed = false;
+  const clear = h.chrome.alarms.clear.bind(h.chrome.alarms);
+  h.chrome.alarms.clear = async (name) => {
+    if (name === 'xingchi.tickets' && !delayed) { delayed = true; clearing.resolve(); await releaseClear.promise; }
+    return clear(name);
+  };
+  try {
+    for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent({ url: 'https://xingchiapi.com/api/v1/lottery' }));
+    await clearing.promise;
+    assert.equal((await h.state()).queue.running, false);
+    assert.equal((await h.send({ type: 'queue:stop' })).ok, true);
+  } finally { releaseClear.resolve(); }
+  const after = await h.idle();
+  assert.equal(h.requests.length, 0, 'Stop also invalidates a wake before its first scheduler reservation');
+  assert.equal(after.queue.running, false);
+});
+
+for (const trigger of ['lottery request', 'source navigation']) {
+  test(`a ${trigger} rechecks empty-ticket accounts without rereading confirmed checkins`, async () => {
+    const h = await harness();
+    await h.add(2407, undefined, undefined, true);
+    h.claimed.set('synthetic-token-2407', true);
+    h.lottery.set('synthetic-token-2407', { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+    await h.send({ type: 'automation:wake' }); await h.idle();
+    h.requests.length = 0;
+    h.lottery.set('synthetic-token-2407', { enabled: true, available_tickets: 2, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+    if (trigger === 'lottery request') await h.emit(h.chrome.webRequest.onCompleted, {
+      url: 'https://xingchiapi.com/api/v1/lottery', tabId: 8, initiator: 'https://xingchiapi.com', statusCode: 200, method: 'GET',
+    });
+    else await h.emit(h.chrome.tabs.onUpdated, 8, { status: 'complete' }, { url: 'https://xingchiapi.com/dashboard' });
+    assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 2);
+    assert.equal(h.requests.filter((r) => r.path === '/user/checkin').length, 0);
+    h.requests.length = 0;
+    await h.send({ type: 'automation:wake' }); await h.idle();
+    assert.equal(h.requests.length, 0, 'After consuming the new tickets the account is idle again');
+  });
+}
+
+test('manual refresh still reads completed accounts and makes newly available tickets runnable', async () => {
+  const h = await harness();
+  await h.add(2408, undefined, undefined, true);
+  h.claimed.set('synthetic-token-2408', true);
+  h.lottery.set('synthetic-token-2408', { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  h.requests.length = 0;
+  h.lottery.set('synthetic-token-2408', { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+  assert.equal((await h.send({ type: 'account:refresh', accountId: '2408' })).ok, true);
+  assert.ok(h.requests.some((r) => r.path === '/user/checkin'));
+  assert.ok(h.requests.some((r) => r.path === '/lottery'));
+  assert.ok(h.requests.every((r) => r.method === 'GET'), 'Refresh is still read-only');
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+});
+
+test('a source ticket event during an in-flight empty response is not lost', { timeout: 3000 }, async () => {
+  const gate = deferred(); const entered = deferred(); let hold = false;
+  const empty = { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 };
+  const h = await harness({ route: async (r) => {
+    if (hold && r.path === '/lottery') {
+      hold = false; entered.resolve(); await gate.promise;
+      return response(empty);
+    }
+  } });
+  await h.add(2409, undefined, undefined, true);
+  h.claimed.set('synthetic-token-2409', true);
+  h.lottery.set('synthetic-token-2409', { ...empty });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  h.requests.length = 0; hold = true;
+  for (const listener of h.chrome.tabs.onUpdated.listeners) listener(8, { status: 'complete' }, { url: 'https://xingchiapi.com/dashboard' });
+  await entered.promise;
+  h.lottery.set('synthetic-token-2409', { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+  for (const listener of h.chrome.webRequest.onCompleted.listeners) listener({
+    url: 'https://xingchiapi.com/api/v1/lottery', tabId: 8, initiator: 'https://xingchiapi.com', statusCode: 200, method: 'GET',
+  });
+  gate.resolve(); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1, 'Read the new ticket after the older empty response');
+  assert.equal(h.requests.filter((r) => r.path === '/user/checkin').length, 0);
+});
+
+test('a ticket event during refresh-all survives a stale empty response and rechecks after refresh', { timeout: 3000 }, async () => {
+  const gate = deferred(); const entered = deferred(); let hold = false;
+  const empty = { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 };
+  const h = await harness({ route: async (r) => {
+    if (hold && r.path === '/lottery') {
+      hold = false; entered.resolve(); await gate.promise;
+      return response(empty);
+    }
+  } });
+  await h.add(2415, undefined, undefined, true);
+  h.claimed.set('synthetic-token-2415', true);
+  h.lottery.set('synthetic-token-2415', { ...empty });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  h.requests.length = 0; hold = true;
+  await h.send({ type: 'accounts:refresh' }); await entered.promise;
+  h.lottery.set('synthetic-token-2415', { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+  for (const listener of h.chrome.webRequest.onCompleted.listeners) listener({
+    url: 'https://xingchiapi.com/api/v1/lottery', tabId: 8, initiator: 'https://xingchiapi.com', statusCode: 200, method: 'GET',
+  });
+  await tick();
+  const delayed = h.alarms.get('xingchi.tickets');
+  assert.ok(delayed, 'A source event must not disappear behind the refresh queue');
+  h.advance(30001);
+  for (const listener of h.chrome.alarms.onAlarm.listeners) listener(delayed);
+  await tick();
+  assert.ok(h.alarms.get('xingchi.tickets').when > delayed.when, 'An unfinished refresh keeps the recheck scheduled');
+  gate.resolve(); await h.idle();
+  assert.ok(h.requests.every((r) => r.method === 'GET'), 'Refresh still only reads');
+  h.advance(30001); await h.emit(h.chrome.alarms.onAlarm, h.alarms.get('xingchi.tickets'));
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+});
+
+test('a ticket event deferred behind consecutive manual refreshes keeps a scheduled recheck', { timeout: 3000 }, async () => {
+  const gate = deferred(); const entered = deferred(); let hold = false;
+  const h = await harness({ route: async (r) => {
+    if (hold && r.path === '/user/profile' && r.token === 'synthetic-token-2418') {
+      hold = false; entered.resolve(); await gate.promise;
+    }
+  } });
+  for (const id of [2418, 2419, 2420]) {
+    await h.add(id, undefined, undefined, true);
+    h.claimed.set(`synthetic-token-${id}`, true);
+    h.lottery.set(`synthetic-token-${id}`, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+  }
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  h.requests.length = 0; hold = true;
+  const first = h.send({ type: 'account:refresh', accountId: '2418' }); await entered.promise;
+  h.lottery.set('synthetic-token-2420', { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+  for (const listener of h.chrome.webRequest.onCompleted.listeners) listener({
+    url: 'https://xingchiapi.com/api/v1/lottery', tabId: 8, initiator: 'https://xingchiapi.com', statusCode: 200, method: 'GET',
+  });
+  await tick();
+  const second = h.send({ type: 'account:refresh', accountId: '2419' }); await tick();
+  gate.resolve();
+  assert.ok((await first).ok); assert.ok((await second).ok); await h.idle();
+  assert.ok(h.requests.every((r) => r.method === 'GET'), 'Both manual refreshes only read');
+  const delayed = h.alarms.get('xingchi.tickets');
+  assert.ok(delayed, 'The ticket event must stay scheduled when another manual job joins the tail');
+  h.advance(30001); await h.emit(h.chrome.alarms.onAlarm, delayed);
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw' && r.token === 'synthetic-token-2420').length, 1);
+});
+
+test('a ticket event in the idle cooldown schedules one delayed recheck instead of losing new tickets', async () => {
+  const h = await harness();
+  await h.add(2412, undefined, undefined, true);
+  h.claimed.set('synthetic-token-2412', true);
+  h.lottery.set('synthetic-token-2412', { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+  const event = { url: 'https://xingchiapi.com/api/v1/lottery', tabId: 8, initiator: 'https://xingchiapi.com', statusCode: 200, method: 'GET' };
+  await h.emit(h.chrome.webRequest.onCompleted, event);
+  h.requests.length = 0; h.advance(1000);
+  h.lottery.set('synthetic-token-2412', { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+  await h.emit(h.chrome.webRequest.onCompleted, event);
+  assert.equal(h.requests.length, 0, 'Nearby source events remain coalesced');
+  const delayed = [...h.alarms.values()].find((alarm) => alarm.name === 'xingchi.tickets');
+  assert.ok(delayed, 'A coalesced ticket event must get a later recheck');
+  assert.equal(delayed.periodInMinutes, undefined);
+  h.advance(30000); await h.emit(h.chrome.alarms.onAlarm, delayed);
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+});
+
+test('a failed ticket recheck stays invalidated across worker recovery', async () => {
+  let offline = false;
+  const original = await harness({ route: (r) => { if (offline && r.path === '/user/profile') throw new Error('Offline'); } });
+  await original.add(2413, undefined, undefined, true);
+  original.claimed.set('synthetic-token-2413', true);
+  original.lottery.set('synthetic-token-2413', { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+  await original.send({ type: 'automation:wake' }); await original.idle();
+  offline = true;
+  await original.emit(original.chrome.tabs.onUpdated, 8, { status: 'complete' }, { url: 'https://xingchiapi.com/dashboard' });
+  const h = await harness({ local: original.chrome.storage.local.data });
+  h.profiles.set('synthetic-token-2413', { id: 2413 });
+  h.lottery.set('synthetic-token-2413', { enabled: true, available_tickets: 1, daily_limit: 10, draws_today: 3, remaining_today: 7 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
+  assert.equal(h.requests.filter((r) => r.path === '/user/checkin').length, 0);
+});
+
+test('changing the reset timezone invalidates completion checkpoints', async () => {
+  const h = await harness({ initialTime: '2026-11-27T16:30:00Z' });
+  await h.add(2410, undefined, undefined, true);
+  h.claimed.set('synthetic-token-2410', true);
+  h.lottery.set('synthetic-token-2410', { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 3 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  await h.send({ type: 'account:automation', accountId: '2410', resetTimezone: 'Asia/Ho_Chi_Minh' });
+  h.requests.length = 0;
+  h.claimed.set('synthetic-token-2410', false);
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/user/checkin' && r.method === 'POST').length, 1);
+});
+
+test('durable completion invalidation overrides a stale session after a timezone change', async () => {
+  const original = await harness();
+  await original.add(2416); await original.enable('2416');
+  await original.send({ type: 'automation:wake' }); await original.idle();
+  const staleSession = clone(original.chrome.storage.session.data);
+  await original.send({ type: 'account:automation', accountId: '2416', resetTimezone: 'UTC' });
+  // Recovery may see committed local metadata before the newer volatile snapshot is written.
+  const h = await harness({ local: original.chrome.storage.local.data, session: staleSession });
+  h.profiles.set('synthetic-token-2416', { id: 2416 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal((await h.state()).accounts[0].resetTimezone, 'UTC');
+  assert.equal(h.requests.filter((r) => r.path === '/user/checkin' && r.method === 'POST').length, 1,
+    'An explicit invalidation must not be overwritten by an older session completion');
+});
+
+test('legacy session completion is migrated when durable completion metadata is absent', async () => {
+  const original = await harness();
+  await original.add(2417); await original.enable('2417');
+  await original.send({ type: 'automation:wake' }); await original.idle();
+  const local = clone(original.chrome.storage.local.data);
+  delete local['xingchi.accounts.v1'][0].checkinDoneUntil;
+  const h = await harness({ local, session: original.chrome.storage.session.data });
+  h.profiles.set('synthetic-token-2417', { id: 2417 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.length, 0, 'A verified legacy completion can still be reused');
+});
+
+test('invalid completion checkpoints cannot suppress account work after recovery', async () => {
+  const original = await harness(); await original.add(2411, undefined, undefined, true);
+  const local = clone(original.chrome.storage.local.data);
+  local['xingchi.accounts.v1'][0].checkinDoneUntil = 'synthetic-checkpoint-secret';
+  local['xingchi.accounts.v1'][0].spinEmptyUntil = Date.parse('2099-01-01T00:00:00Z');
+  const h = await harness({ local });
+  h.profiles.set('synthetic-token-2411', { id: 2411 });
+  await h.send({ type: 'automation:wake' }); await h.idle();
+  assert.equal(h.requests.filter((r) => r.path === '/user/checkin' && r.method === 'POST').length, 1);
+  assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 2);
+  assert.ok(!JSON.stringify(withoutTokens(h.chrome.storage.local.data)).includes('synthetic-checkpoint-secret'));
+});
+
 test('daily alarms require per-account opt-in and a browser restart restores the saved session', async () => {
   const h = await harness();
   await h.add(1001); await h.add(1002); await h.enable('1002');
@@ -895,7 +2165,7 @@ test('daily alarms require per-account opt-in and a browser restart restores the
   assert.ok(state.accounts.every((account) => account.status === 'ready'));
   assert.equal(restarted.requests.length, 0, 'A restart must not replay queued work by itself');
   await restarted.send({ type: 'queue:start' }); await restarted.idle();
-  assert.ok(restarted.requests.some((request) => request.token === 'synthetic-token-1002' && request.path === '/user/checkin'));
+  assert.equal(restarted.requests.length, 0, 'A confirmed daily claim remains idle after a same-day browser restart');
   await h.send({ type: 'account:toggle', accountId: '1002', enabled: false });
   assert.equal(h.alarms.size, 0);
 });
@@ -1104,15 +2374,17 @@ test('worker recovery sanitizes token-like resetAt from persisted spin intents',
   assert.equal((await restored.state()).accounts[0].spinPending, true);
 });
 
-test('site capture cannot clear or replace a manual-token confirmation candidate', async () => {
-  const h = await harness(); const token = 'synthetic-manual-capture';
-  h.profiles.set(token, { id: 1430 });
-  assert.equal((await h.send({ type: 'account:manual', token })).ok, true);
-  const capture = await h.send({ type: 'account:capture' });
-  assert.equal(capture.ok, false);
-  assert.equal(capture.error.code, 'NO_PENDING_TAB');
-  assert.equal(capture.state.pending.accountId, '1430');
-  assert.equal((await h.send({ type: 'account:confirm', accountId: '1430' })).ok, true);
+test('removed manual token import cannot create or replace any connection', async () => {
+  const h = await harness();
+  await h.send({ type: 'account:add' });
+  const before = (await h.state()).pending;
+  h.profiles.set('synthetic-manual-1401', { id: 1401 });
+  const result = await h.send({ type: 'account:manual', token: 'synthetic-manual-1401' });
+  assert.equal(result.ok, false);
+  assert.equal(result.error.code, 'INVALID_MESSAGE');
+  assert.deepEqual((await h.state()).pending, before);
+  assert.equal(h.requests.length, 0);
+  assert.ok(!JSON.stringify([h.chrome.storage.local.data, h.chrome.storage.session.data]).includes('synthetic-manual-1401'));
 });
 
 test('a zero daily limit is unlimited and does not trust remaining_today as a hard cap', async () => {
@@ -1131,60 +2403,296 @@ test('a zero daily limit is unlimited and does not trust remaining_today as a ha
   assert.equal(state.accounts[0].spinPending, false);
 });
 
-test('manual token import verifies the server identity and still requires explicit confirmation', async () => {
+test('website tokens outside an explicit connection never verify or expire an unrelated account', async () => {
   const h = await harness();
-  const token = 'synthetic-manual-secret';
-  h.profiles.set(token, { id: 1401, username: 'Manual ' + token, email: 'manual@example.invalid' });
-  const candidate = await h.send({ type: 'account:manual', token });
-  assert.equal(candidate.ok, true);
-  assert.equal(candidate.state.accounts.length, 0);
-  assert.equal(candidate.state.pending.accountId, '1401');
-  assert.equal(candidate.state.pending.tabId, null);
-  assert.equal(h.tabs.size, 0);
-  assert.equal((await h.send({ type: 'account:confirm', accountId: '1402', label: 'Wrong ID' })).ok, false);
-  const result = await h.send({ type: 'account:confirm', accountId: '1401', label: 'Manual account' });
+  await h.add(7001);
+  h.requests.length = 0;
+  for (const token of ['synthetic-foreign-valid', 'synthetic-foreign-expired']) {
+    h.profiles.set('synthetic-foreign-valid', { id: 7999 });
+    await h.dispatch({ type: 'site:token-detected', token }, {
+      id: h.chrome.runtime.id, frameId: 0, tab: { id: 91 }, url: 'https://xingchiapi.com/dashboard',
+    });
+  }
+  const state = await h.state();
+  assert.equal(state.accounts[0].status, 'ready');
+  assert.equal(state.pending, null);
+  assert.equal(h.requests.length, 0);
+  assert.equal(h.chrome.storage.local.data[tokenKey('7001')], 'synthetic-token-7001');
+});
+
+const siteSender = (h, tabId) => ({ id: h.chrome.runtime.id, frameId: 0, tab: { id: tabId }, url: 'https://xingchiapi.com/dashboard' });
+async function reportSiteToken(h, tab, token, refreshToken) {
+  const candidate = h.chrome.storage.session.data['xingchi.pending.v1'];
+  await h.dispatch({ type: 'site:token-detected', token, refreshToken, nonce: candidate?.nonce }, siteSender(h, tab.id));
+}
+
+for (const origin of ['other-tab', 'other-frame', 'other-extension', 'other-origin', 'stale-nonce']) {
+  test(`connection ignores a website session from ${origin}`, async () => {
+    const h = await harness();
+    await h.send({ type: 'account:add' });
+    const tab = [...h.tabs.values()].at(-1);
+    h.profiles.set('synthetic-foreign-7002', { id: 7002 });
+    const candidate = h.chrome.storage.session.data['xingchi.pending.v1'];
+    const sender = siteSender(h, tab.id);
+    if (origin === 'other-tab') sender.tab.id++;
+    if (origin === 'other-frame') sender.frameId = 1;
+    if (origin === 'other-extension') sender.id = 'external-extension';
+    if (origin === 'other-origin') sender.url = 'https://example.invalid/dashboard';
+    await h.dispatch({ type: 'site:token-detected', token: 'synthetic-foreign-7002', nonce: origin === 'stale-nonce' ? 'stale' : candidate.nonce }, sender);
+    assert.equal(h.requests.length, 0);
+    assert.equal((await h.state()).pending.accountId, null);
+  });
+}
+
+test('a bound website session waits for confirmation and cannot be replaced by another token', async () => {
+  const h = await harness();
+  await h.send({ type: 'account:add' });
+  const tab = [...h.tabs.values()].at(-1);
+  h.profiles.set('synthetic-bound-7003', { id: 7003, email: 'bound@example.invalid' });
+  h.profiles.set('synthetic-replacement-7004', { id: 7004 });
+  await reportSiteToken(h, tab, 'synthetic-bound-7003', 'synthetic-refresh-7003');
+  const before = await h.state();
+  assert.equal(before.pending.accountId, '7003');
+  assert.equal(before.pending.tabId, tab.id);
+  assert.equal(before.accounts.length, 0);
+  assert.equal(h.requests.filter(r => r.method === 'POST').length, 0);
+  await reportSiteToken(h, tab, 'synthetic-replacement-7004');
+  assert.deepEqual((await h.state()).pending, before.pending);
+  assert.equal(h.requests.filter(r => r.token === 'synthetic-replacement-7004').length, 0);
+  const confirmed = await h.send({ type: 'account:confirm', accountId: '7003', label: 'Bound' });
+  assert.equal(confirmed.ok, true);
+  assert.equal(confirmed.state.accounts[0].enabled, true);
+  assert.equal(confirmed.state.accounts[0].spinEnabled, true);
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.7003'], 'synthetic-refresh-7003');
+});
+
+test('a failed bound login leaves every saved session and candidate identity unchanged', async () => {
+  const h = await harness();
+  await h.add(7005, undefined, undefined, false, 'synthetic-refresh-7005');
+  await h.send({ type: 'account:add' });
+  const tab = [...h.tabs.values()].at(-1);
+  await reportSiteToken(h, tab, 'synthetic-expired-login');
+  const state = await h.state();
+  assert.equal(state.accounts[0].status, 'ready');
+  assert.equal(state.pending.accountId, null);
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.7005'], 'synthetic-refresh-7005');
+});
+
+for (const trigger of ['read', 'confirm', 'alarm', 'restart']) {
+  test(`expired connection is removed with its temporary credentials on ${trigger}`, async () => {
+    const h = await harness();
+    await h.send({ type: 'account:add' });
+    const tab = [...h.tabs.values()].at(-1);
+    tab.token = 'synthetic-expiring-7006';
+    h.profiles.set(tab.token, { id: 7006 });
+    await h.send({ type: 'account:capture' });
+    h.advance(11 * 60 * 1000);
+    let active = h;
+    if (trigger === 'restart') active = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, initialTime: '2026-11-27T09:11:00Z' });
+    if (trigger === 'confirm') {
+      const result = await h.send({ type: 'account:confirm', accountId: '7006' });
+      assert.equal(result.error.code, 'CAPTURE_EXPIRED');
+    }
+    if (trigger === 'alarm') await h.emit(h.chrome.alarms.onAlarm, { name: 'xingchi.capture' });
+    const state = await active.state();
+    assert.equal(state.pending, null);
+    assert.equal(state.connectionError?.code, 'CAPTURE_EXPIRED');
+    assert.equal(active.chrome.storage.session.data['xingchi.pending.v1'], undefined);
+    assert.ok(!JSON.stringify([state, active.chrome.storage.local.data, active.chrome.storage.session.data]).includes('synthetic-expiring-7006'));
+    assert.equal(state.accounts.length, 0);
+  });
+}
+
+test('legacy manual candidates are discarded without losing previously saved accounts', async () => {
+  const h = await harness();
+  await h.add(7007);
+  const restored = await harness({ local: h.chrome.storage.local.data, session: {
+    'xingchi.pending.v1': { tabId: null, nonce: 'legacy', expiresAt: Date.parse('2026-11-27T09:10:00Z'), accountId: '7008', identity: { id: '7008' }, token: 'synthetic-legacy-manual' },
+  } });
+  const state = await restored.state();
+  assert.equal(state.accounts[0].accountId, '7007');
+  assert.equal(state.pending, null);
+  assert.equal(restored.chrome.storage.session.data['xingchi.pending.v1'], undefined);
+  assert.equal(restored.requests.length, 0);
+});
+
+test('website permission waits for login tab cleanup to finish', async () => {
+  const h = await harness({ deferTabLoad: true });
+  const adding = h.send({ type: 'account:add' });
+  for (let n = 0; n < 30 && h.tabs.size === 0; n++) await tick();
+  const tab = [...h.tabs.values()].at(-1);
+  const before = await h.send({ type: 'site:capture-check' }, siteSender(h, tab.id));
+  assert.equal(before, null, 'A stale website session cannot be read while cleanup is pending');
+  h.completeTab(tab.id);
+  assert.equal((await adding).ok, true);
+  const after = await h.send({ type: 'site:capture-check' }, siteSender(h, tab.id));
+  assert.equal(after.nonce, h.chrome.storage.session.data['xingchi.pending.v1'].nonce);
+});
+
+test('expired profile verification cannot restore a candidate or its credentials', async () => {
+  const gate = deferred(); let requested = false;
+  const h = await harness({ route: r => {
+    if (r.path === '/user/profile') { requested = true; return gate.promise; }
+  } });
+  await h.send({ type: 'account:add' });
+  const tab = [...h.tabs.values()].at(-1); tab.token = 'synthetic-delayed-7010';
+  const capturing = h.send({ type: 'account:capture' });
+  for (let n = 0; n < 30 && !requested; n++) await tick();
+  assert.equal(requested, true);
+  h.advance(11 * 60 * 1000);
+  assert.equal((await h.state()).pending, null);
+  gate.resolve(response({ id: 7010 }));
+  assert.equal((await capturing).error.code, 'CAPTURE_EXPIRED');
+  assert.equal(h.chrome.storage.session.data['xingchi.pending.v1'], undefined);
+  assert.equal((await h.state()).accounts.length, 0);
+});
+
+test('registration progress is accepted only from the active registration tab', async () => {
+  const h = await harness();
+  await h.send({ type: 'account:register', email: 'synthetic@example.invalid', password: 'test-password' });
+  const tab = [...h.tabs.values()].at(-1);
+  await h.dispatch({ type: 'register:progress', code: 'success', hasSession: true }, siteSender(h, tab.id + 1));
+  assert.equal((await h.state()).register.code, 'opened');
+  await h.dispatch({ type: 'register:progress', code: 'filled' }, siteSender(h, tab.id));
+  assert.equal((await h.state()).register.code, 'filled');
+});
+
+test('relogin intent survives worker recovery and reconnects only its selected account', async () => {
+  const h = await harness(); await h.add(7011);
+  h.profiles.delete('synthetic-token-7011');
+  await h.send({ type: 'account:refresh', accountId: '7011' });
+  await h.send({ type: 'account:relogin', accountId: '7011' });
+  const login = [...h.tabs.values()].at(-1);
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  restored.profiles.set('synthetic-recovered-7011', { id: 7011 });
+  await reportSiteToken(restored, login, 'synthetic-recovered-7011', 'synthetic-refresh-7011');
+  const state = await restored.state();
+  assert.equal(state.accounts[0].status, 'ready');
+  assert.equal(state.pending, null);
+  assert.equal(restored.chrome.storage.local.data['xingchi.refresh.7011'], 'synthetic-refresh-7011');
+});
+
+for (const cancel of ['expiry', 'closed-tab']) {
+  test(`relogin cannot commit credentials after ${cancel} during a delayed storage write`, async () => {
+    const h = await harness(); await h.add(7012);
+    h.profiles.delete('synthetic-token-7012');
+    await h.send({ type: 'account:refresh', accountId: '7012' });
+    await h.send({ type: 'account:relogin', accountId: '7012' });
+    const tab = [...h.tabs.values()].at(-1);
+    h.profiles.set('synthetic-late-7012', { id: 7012 });
+    const gate = deferred(); let writing = false;
+    const original = h.chrome.storage.local.set;
+    h.chrome.storage.local.set = async values => {
+      if (values[tokenKey('7012')] === 'synthetic-late-7012') { writing = true; await gate.promise; }
+      return original(values);
+    };
+    const receiving = reportSiteToken(h, tab, 'synthetic-late-7012', 'synthetic-late-refresh-7012');
+    for (let n = 0; n < 30 && !writing; n++) await tick();
+    assert.equal(writing, true);
+    let canceling;
+    if (cancel === 'expiry') {
+      h.advance(11 * 60 * 1000);
+      canceling = h.emit(h.chrome.alarms.onAlarm, { name: 'xingchi.capture' });
+    } else canceling = h.emit(h.chrome.tabs.onRemoved, tab.id);
+    await tick();
+    gate.resolve(); await Promise.all([receiving, canceling]);
+    for (let n = 0; n < 20; n++) await tick();
+    const state = await h.state();
+    assert.equal(state.accounts[0].status, 'expired');
+    assert.equal(h.chrome.storage.local.data[tokenKey('7012')], undefined);
+    assert.equal(h.chrome.storage.local.data['xingchi.refresh.7012'], undefined);
+    assert.equal(state.pending, null);
+    if (cancel === 'expiry') assert.equal(state.connectionError.code, 'CAPTURE_EXPIRED');
+  });
+}
+
+test('old connection cleanup cannot erase the expiry alarm of a newer connection', async () => {
+  const h = await harness(); await h.send({ type: 'account:add' });
+  h.advance(11 * 60 * 1000);
+  const gate = deferred(); let clearing = false;
+  const original = h.chrome.alarms.clear;
+  h.chrome.alarms.clear = async name => {
+    if (name === 'xingchi.capture' && !clearing) { clearing = true; await gate.promise; }
+    return original(name);
+  };
+  const expiring = h.emit(h.chrome.alarms.onAlarm, { name: 'xingchi.capture' });
+  for (let n = 0; n < 30 && !clearing; n++) await tick();
+  assert.equal(clearing, true);
+  const adding = h.send({ type: 'account:add' });
+  await tick(); await tick();
+  gate.resolve(); await Promise.all([expiring, adding]);
+  const candidate = (await h.state()).pending;
+  assert.ok(candidate);
+  assert.equal(h.alarms.get('xingchi.capture')?.when, candidate.expiresAt);
+});
+
+test('worker recovery never grants website access before login cleanup completed', async () => {
+  const h = await harness({ deferTabLoad: true });
+  const adding = h.send({ type: 'account:add' });
+  for (let n = 0; n < 30 && !h.chrome.storage.session.data['xingchi.pending.v1']; n++) await tick();
+  const tab = [...h.tabs.values()].at(-1);
+  assert.equal(h.injected.length, 0);
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const permit = await restored.send({ type: 'site:capture-check' }, siteSender(restored, tab.id));
+  h.completeTab(tab.id); await adding;
+  assert.equal(permit, null);
+  assert.equal((await restored.state()).pending, null);
+});
+
+test('canceled reconnection confirmation restores the previously saved session pair', async () => {
+  const h = await harness();
+  await h.add(7013, 'synthetic-original-7013', 'Original', false, 'synthetic-original-refresh-7013');
+  await h.send({ type: 'account:add' });
+  const tab = [...h.tabs.values()].at(-1);
+  tab.token = 'synthetic-replacement-7013'; tab.refreshToken = 'synthetic-replacement-refresh-7013';
+  h.profiles.set(tab.token, { id: 7013 });
+  await h.send({ type: 'account:capture' });
+  const gate = deferred(); let writing = false;
+  const original = h.chrome.storage.local.set;
+  h.chrome.storage.local.set = async values => {
+    if (values[tokenKey('7013')] === tab.token) { writing = true; await gate.promise; }
+    return original(values);
+  };
+  const confirming = h.send({ type: 'account:confirm', accountId: '7013', label: 'Changed' });
+  for (let n = 0; n < 30 && !writing; n++) await tick();
+  assert.equal(writing, true);
+  const canceling = h.emit(h.chrome.tabs.onRemoved, tab.id);
+  await tick(); gate.resolve();
+  const [result] = await Promise.all([confirming, canceling]);
+  assert.equal(result.ok, false);
+  const state = await h.state();
+  assert.equal(state.accounts[0].status, 'ready');
+  assert.equal(state.accounts[0].label, 'Original');
+  assert.equal(h.chrome.storage.local.data[tokenKey('7013')], 'synthetic-original-7013');
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.7013'], 'synthetic-original-refresh-7013');
+});
+
+test('reconnecting through login preserves disabled automation choices and the refresh pair', async () => {
+  const h = await harness();
+  await h.add(1404, undefined, undefined, false, 'synthetic-original-refresh-1404');
+  await h.send({ type: 'account:add' });
+  const tab = [...h.tabs.values()].at(-1);
+  tab.token = 'synthetic-reconnected-1404'; tab.refreshToken = 'synthetic-new-refresh-1404';
+  h.profiles.set(tab.token, { id: 1404 });
+  assert.equal((await h.send({ type: 'account:capture' })).ok, true);
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.1404'], 'synthetic-original-refresh-1404');
+  const result = await h.send({ type: 'account:confirm', accountId: '1404' });
   assert.equal(result.ok, true);
-  // New accounts (including manual import) start disabled until the user opts in via the popup toggle.
   assert.equal(result.state.accounts[0].enabled, false);
   assert.equal(result.state.accounts[0].spinEnabled, false);
-  assert.equal(result.state.accounts[0].resetTimezone, 'Asia/Shanghai');
-  assert.equal(h.requests.filter((r) => r.path === '/user/profile').length, 2);
-  assert.ok(!JSON.stringify([candidate, result, h.broadcasts, withoutTokens(h.chrome.storage.local.data), h.logs]).includes(token));
-  assert.equal(h.chrome.storage.local.data[tokenKey('1401')], token);
-  assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes(token));
+  assert.equal(h.chrome.storage.local.data['xingchi.refresh.1404'], 'synthetic-new-refresh-1404');
 });
 
-test('invalid manual tokens and website senders never create accounts or send profile requests', async () => {
-  const h = await harness();
-  for (const token of ['', null, 'bad token', 'x'.repeat(16385)]) {
-    assert.equal((await h.send({ type: 'account:manual', token })).ok, false);
-  }
-  assert.equal((await h.send({ type: 'account:manual', token: 'synthetic-secret' }, {
-    id: h.chrome.runtime.id, tab: { id: 1 }, url: 'https://xingchiapi.com/dashboard',
-  })).ok, false);
-  assert.equal(h.requests.length, 0);
-  assert.equal((await h.state()).pending, null);
-});
-
-test('a failed manual import invalidates an old candidate rather than confirming the previous token', async () => {
-  const h = await harness();
-  h.profiles.set('synthetic-manual-1402', { id: 1402 });
-  assert.equal((await h.send({ type: 'account:manual', token: 'synthetic-manual-1402' })).ok, true);
-  assert.equal((await h.send({ type: 'account:manual', token: 'synthetic-expired-token' })).ok, false);
-  assert.equal((await h.state()).pending, null);
-  assert.equal((await h.send({ type: 'account:confirm', accountId: '1402' })).ok, false);
-  assert.ok(!JSON.stringify(h.chrome.storage.local.data).includes('synthetic-manual-1402'));
-  assert.ok(!JSON.stringify(h.chrome.storage.session.data).includes('synthetic-manual-1402'));
-});
-
-test('reconnecting a manually imported ID preserves both toggles and the unresolved spin intent', async () => {
+test('reconnecting through login preserves both toggles and the unresolved spin intent', async () => {
   const h = await harness({ route: (r) => { if (r.path === '/lottery/draw') throw new Error('Lost reply'); } });
   await h.add(1403); await h.enable('1403');
   await h.send({ type: 'account:automation', accountId: '1403', spinEnabled: true, resetTimezone: 'UTC' });
   await h.send({ type: 'automation:wake' }); await h.idle();
   assert.equal((await h.state()).accounts[0].spinPending, true);
-  h.profiles.set('synthetic-reconnected-1403', { id: 1403 });
-  assert.equal((await h.send({ type: 'account:manual', token: 'synthetic-reconnected-1403' })).ok, true);
+  await h.send({ type: 'account:add' });
+  const tab = [...h.tabs.values()].at(-1); tab.token = 'synthetic-reconnected-1403';
+  h.profiles.set(tab.token, { id: 1403 });
+  assert.equal((await h.send({ type: 'account:capture' })).ok, true);
   assert.equal((await h.send({ type: 'account:confirm', accountId: '1403' })).ok, true);
   const account = (await h.state()).accounts[0];
   assert.equal(account.enabled, true); assert.equal(account.spinEnabled, true);
@@ -1355,35 +2863,40 @@ test('website senders cannot control the queue or retrieve account state', async
   assert.equal(h.requests.length, 0);
 });
 
-test('the site bridge reads auth_token and refresh_token on an explicit trusted capture and never writes or touches DOM', async () => {
-  let source;
-  try { source = await readFile(bridgePath, 'utf8'); } catch (error) { if (error.code !== 'ENOENT') throw error; source = ''; }
-  const onMessage = event(); const sendMessage = event(); const reads = []; const responses = [];
+test('the site bridge reads a session only for a permitted connection or trusted explicit capture', async () => {
+  const source = await readFile(bridgePath, 'utf8');
+  const onMessage = event(); const messages = []; const reads = []; const responses = [];
+  let permit = null; let poll;
   const context = vm.createContext({
-    chrome: { runtime: { id: 'synthetic-extension', getURL: (path) => `chrome-extension://synthetic-extension/${path}`, onMessage, sendMessage: sendMessage.emit } },
+    chrome: { runtime: { id: 'synthetic-extension', getURL: (path) => `chrome-extension://synthetic-extension/${path}`, onMessage,
+      async sendMessage(message) { messages.push(clone(message)); return message.type === 'site:capture-check' ? permit : undefined; } } },
     location: { origin: 'https://xingchiapi.com' },
     localStorage: { getItem(key) { reads.push(key); return 'synthetic-bridge-token'; }, setItem() { assert.fail('No site writes'); } },
+    setInterval(callback) { poll = callback; },
   });
   vm.runInContext(source, context, { filename: 'site-bridge.js' });
-  assert.equal(reads.length, 2, 'Auto-detect reads both tokens once on load');
-    assert.equal(sendMessage.calls.length, 1, 'Auto-detect sends the session once');
-    assert.equal(sendMessage.calls[0][0].type, 'site:token-detected');
-    assert.equal(sendMessage.calls[0][0].refreshToken, 'synthetic-bridge-token', 'Auto-detect includes the refresh token');
-  reads.length = 0; sendMessage.calls.length = 0;
-  assert.equal(typeof onMessage.listeners[0], 'function', 'Bridge must listen for explicit capture');
-  const listener = onMessage.listeners[0];
-  listener({ type: 'state:get' }, { id: 'synthetic-extension' }, (result) => responses.push(result));
-  listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'external-extension' }, (result) => responses.push(result));
-  listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'synthetic-extension', url: 'chrome-extension://synthetic-extension/popup.html' }, (result) => responses.push(result));
-  assert.equal(reads.length, 0, 'Manual capture only reads on explicit trusted request');
-  listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'synthetic-extension', url: 'chrome-extension://synthetic-extension/service-worker.js' }, (result) => responses.push(result));
+  await tick();
+  assert.equal(reads.length, 0, 'No credentials are read outside a user connection');
+  assert.equal(messages.filter(m => m.type === 'site:token-detected').length, 0);
+  permit = { nonce: 'synthetic-permit' };
+  await poll(); await tick();
   assert.deepEqual(reads, ['auth_token', 'refresh_token']);
-  assert.equal(responses.at(-1).token, 'synthetic-bridge-token');
-    assert.equal(responses.at(-1).refreshToken, 'synthetic-bridge-token');
-    assert.equal(responses.at(-1).nonce, 'synthetic-nonce');
-  });
+  const detected = messages.find(m => m.type === 'site:token-detected');
+  assert.deepEqual(detected, { type: 'site:token-detected', token: 'synthetic-bridge-token', refreshToken: 'synthetic-bridge-token', nonce: 'synthetic-permit' });
+  await poll(); await tick();
+  assert.equal(messages.filter(m => m.type === 'site:token-detected').length, 1);
+  reads.length = 0;
+  const listener = onMessage.listeners[0];
+  listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'external-extension' }, result => responses.push(result));
+  listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'synthetic-extension', url: 'chrome-extension://synthetic-extension/popup.html' }, result => responses.push(result));
+  assert.equal(reads.length, 0);
+  listener({ type: 'site:capture', nonce: 'synthetic-nonce' }, { id: 'synthetic-extension', url: 'chrome-extension://synthetic-extension/service-worker.js' }, result => responses.push(result));
+  assert.deepEqual(reads, ['auth_token', 'refresh_token']);
+  assert.equal(responses.at(-1).nonce, 'synthetic-nonce');
+  assert.equal(responses.at(-1).refreshToken, 'synthetic-bridge-token');
+});
 
-  test('an expired access token is renewed with the refresh token and the rotated pair is persisted', async () => {
+test('an expired access token is renewed with the refresh token and the rotated pair is persisted', async () => {
     let firstCheckin = true;
     const h = await harness({
       route: (record) => {
@@ -1680,9 +3193,10 @@ test('register progress from the helper updates the popup snapshot without a res
   const h = await harness();
   await h.send({ type: 'account:register', email: 'newbie@example.invalid', password: 'longenough1' });
   assert.equal((await h.state()).register.code, 'opened');
-  await h.dispatch({ type: 'register:progress', code: 'filled' });
+  const tab = [...h.tabs.values()].at(-1);
+  await h.dispatch({ type: 'register:progress', code: 'filled' }, siteSender(h, tab.id));
   assert.equal((await h.state()).register.code, 'filled');
-  await h.dispatch({ type: 'register:progress', code: 'success', hasSession: true });
+  await h.dispatch({ type: 'register:progress', code: 'success', hasSession: true }, siteSender(h, tab.id));
   const state = await h.state();
   assert.equal(state.register.code, 'success');
   assert.equal(state.register.hasSession, true);
@@ -1697,7 +3211,7 @@ test('after registration the new session requires confirmation before being adde
   // auto-add: the account waits for an explicit confirmation.
   const tab = [...h.tabs.values()].at(-1);
   tab.token = newToken;
-  await h.dispatch({ type: 'site:token-detected', token: newToken });
+  await reportSiteToken(h, tab, newToken);
   let state = await h.state();
   assert.equal(state.accounts.length, 0, 'new account is not auto-added');
   assert.ok(state.pending, 'a confirmation is pending');
@@ -1707,7 +3221,8 @@ test('after registration the new session requires confirmation before being adde
   assert.equal(state.accounts.length, 1);
   assert.equal(state.accounts[0].accountId, '3100');
   assert.equal(state.accounts[0].label, 'Newbie');
-  assert.equal(state.accounts[0].enabled, false, 'new account starts disabled');
+  assert.equal(state.accounts[0].enabled, true, 'new account starts with automatic checkin enabled');
+  assert.equal(state.accounts[0].spinEnabled, true, 'new account starts with automatic spin enabled');
   assert.equal(state.pending, null, 'pending is cleared after confirm');
   assert.equal(h.chrome.storage.local.data[tokenKey('3100')], newToken);
 });
@@ -1924,13 +3439,8 @@ test('a re-login target ignores a bridge login for a different account', async (
 
   // The bridge sees a login for a DIFFERENT account (999) while 202 is the re-login target.
   h.profiles.set('synthetic-token-999', { id: 999, username: 'Synthetic 999', email: 'synthetic-999@example.invalid', balance: 1, token: 'server-echo-secret' });
-  await h.dispatch({ type: 'site:token-detected', token: 'synthetic-token-999', refreshToken: 'synthetic-refresh-999' });
-  // Wait until the auto-detect verification for the foreign token has run (it stops at the guard).
-  for (let i = 0; i < 400; i++) {
-    if (h.requests.some((r) => r.path === '/user/profile' && r.token === 'synthetic-token-999')) break;
-    await new Promise((r) => setTimeout(r, 5));
-  }
-  await new Promise((r) => setTimeout(r, 30));
+  await reportSiteToken(h, [...h.tabs.values()].at(-1), 'synthetic-token-999', 'synthetic-refresh-999');
+  assert.ok(h.requests.some(r => r.path === '/user/profile' && r.token === 'synthetic-token-999'));
   const after = await h.state();
   assert.equal(after.accounts[0].status, 'expired', 'Target account 202 is not reconnected by a foreign login');
   assert.equal(after.accounts.some((a) => a.accountId === '999'), false, 'Foreign account 999 is not added during a re-login');
@@ -1962,13 +3472,8 @@ test('re-login never logs in for the user: it waits, then reconnects after the u
   h.profiles.set('synthetic-token-205-new', { id: 205, username: 'Synthetic 205', email: 'synthetic-205@example.invalid', balance: 10, token: 'server-echo-secret' });
 
   // The content script reports the login the user just did; the extension only detects + reconnects.
-  h.dispatch({ type: 'site:token-detected', token: 'synthetic-token-205-new', refreshToken: 'synthetic-refresh-205-new' });
-
-  let state = null;
-  for (let i = 0; i < 400 && (!state || state.accounts[0].status !== 'ready'); i += 1) {
-    await new Promise((r) => setTimeout(r, 5));
-    state = await h.state();
-  }
+  await reportSiteToken(h, loginTab, 'synthetic-token-205-new', 'synthetic-refresh-205-new');
+  const state = await h.state();
   assert.equal(state.accounts[0].status, 'ready', 'Reconnected after the user logged in');
   assert.equal(h.chrome.storage.local.data[tokenKey('205')], 'synthetic-token-205-new', 'Persists the token from the user login');
   assert.equal(h.chrome.storage.local.data['xingchi.refresh.205'], 'synthetic-refresh-205-new', 'Persists the refresh token from the user login');
@@ -2020,4 +3525,290 @@ test('account:switch installs the clicked account access and refresh together', 
   assert.ok(switched, 'source tab carries the clicked account token');
   assert.equal(switched.store.get('refresh_token'), 'synthetic-refresh-1207', 'the clicked account refresh is installed so the site session is consistent');
   assert.notEqual(switched.store.get('refresh_token'), 'stale-refresh-other-account', 'the stale refresh is replaced');
+});
+
+const apiKeyFixture = (userId, changes = {}) => ({
+  id: 71, user_id: userId, key: `xc_api_secret_${userId}_AAAA`, name: 'Ứng dụng A', status: 'active',
+  group_id: 5, expires_at: null, token: 'unexpected-secret', ...changes,
+});
+const keyPage = (items, page = 1, total = items.length, pages = 1) => ({ items, total, page, page_size: 10, pages });
+async function keyVersion(h, accountId) {
+  const version = (await h.state()).accounts.find((account) => account.accountId === accountId)?.keyViewVersion;
+  assert.equal(typeof version, 'string', 'API key views need a non-secret account/worker cancellation version');
+  return version;
+}
+async function assertKeysNotStored(h, secrets) {
+  const saved = JSON.stringify([await h.state(), h.chrome.storage.local.data, h.chrome.storage.session.data,
+    h.chrome.storage.local.writes, h.chrome.storage.session.writes, h.broadcasts, h.logs, h.notices]);
+  for (const secret of secrets) assert.equal(saved.includes(secret), false, 'API key plaintext must not enter public or persisted data');
+}
+
+test('API key list is on demand, paginated and strips plaintext before returning metadata', async () => {
+  const first = apiKeyFixture(3701); const second = apiKeyFixture(3701, { id: 72, key: 'xc_api_secret_3701_BBBB', name: 'Ứng dụng B', status: 'inactive' });
+  const h = await harness({ route: (request) => request.path.startsWith('/keys?')
+    ? response(keyPage([first, second], 2, 12, 2)) : undefined });
+  const account = await h.add(3701);
+  const version = await keyVersion(h, account.id);
+  assert.equal(h.requests.some((request) => request.path.startsWith('/keys')), false);
+  h.requests.length = 0;
+  const result = await h.send({ type: 'account:keys:list', accountId: account.id, keyViewVersion: version, page: 2 });
+  assert.deepEqual(result, { ok: true, accountId: '3701', keyViewVersion: version,
+    items: [{ id: '71', name: 'Ứng dụng A', status: 'active' }, { id: '72', name: 'Ứng dụng B', status: 'inactive' }], page: 2, pages: 2, total: 12 });
+  assert.deepEqual(h.requests.map(({ path, method }) => [path, method]), [['/user/profile', 'GET'], ['/keys?page=2&page_size=10', 'GET']]);
+  await assertKeysNotStored(h, [first.key, second.key, 'unexpected-secret']);
+});
+
+test('API key metadata redacts every returned key and saved credential from names', async () => {
+  const first = apiKeyFixture(3702); const second = apiKeyFixture(3702, { id: 72, key: 'xc_api_secret_3702_BBBB' });
+  first.name = `${first.key} ${second.key} synthetic-token-3702 synthetic-refresh-3702`;
+  const h = await harness({ route: (request) => request.path.startsWith('/keys?') ? response(keyPage([first, second])) : undefined });
+  const account = await h.add(3702, undefined, undefined, false, 'synthetic-refresh-3702');
+  const result = await h.send({ type: 'account:keys:list', accountId: account.id, keyViewVersion: await keyVersion(h, account.id), page: 1 });
+  assert.equal(result.ok, true);
+  const publicResult = JSON.stringify(result);
+  for (const secret of [first.key, second.key, account.token, 'synthetic-refresh-3702']) assert.equal(publicResult.includes(secret), false);
+  await assertKeysNotStored(h, [first.key, second.key]);
+});
+
+test('API key reveal returns only the selected owned key to the requesting UI', async () => {
+  const key = apiKeyFixture(3703);
+  const h = await harness({ route: (request) => request.path === '/keys/71' ? response(key) : undefined });
+  const account = await h.add(3703);
+  const before = (await h.state()).accounts[0];
+  const version = await keyVersion(h, account.id);
+  h.requests.length = 0;
+  const result = await h.send({ type: 'account:key:reveal', accountId: account.id, keyViewVersion: version, keyId: '71' },
+    { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('dashboard.html') });
+  assert.deepEqual(result, { ok: true, accountId: '3703', keyViewVersion: version, keyId: '71', key: key.key });
+  const after = (await h.idle()).accounts[0];
+  for (const field of ['lastCheckedAt', 'lastResult', 'spinPending', 'enabled', 'spinEnabled', 'error', 'dashboard']) assert.deepEqual(after[field], before[field], field);
+  assert.deepEqual(h.requests.map(({ path, method }) => [path, method]), [['/user/profile', 'GET'], ['/keys/71', 'GET']]);
+  await assertKeysNotStored(h, [key.key, 'unexpected-secret']);
+});
+
+test('API key messages reject website, unrelated resources and other extensions without requests', async () => {
+  const h = await harness(); const account = await h.add(3704);
+  const version = await keyVersion(h, account.id); h.requests.length = 0;
+  for (const from of [
+    { id: h.chrome.runtime.id, url: 'https://xingchiapi.com/dashboard', tab: { id: 10 } },
+    { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('site-bridge.js') },
+    { id: h.chrome.runtime.id, url: h.chrome.runtime.getURL('popup.html?other') },
+    { id: 'other-extension', url: h.chrome.runtime.getURL('dashboard.html') },
+  ]) for (const type of ['account:keys:list', 'account:key:reveal']) {
+    const result = await h.send({ type, accountId: account.id, keyViewVersion: version, page: 1, keyId: '71' }, from);
+    assert.equal(result.ok, false); assert.equal(result.error.code, 'UNTRUSTED_SENDER'); assert.equal(result.state, undefined);
+  }
+  assert.equal(h.requests.length, 0);
+});
+
+test('API key messages reject stale versions and invalid page or key IDs before network access', async () => {
+  const h = await harness(); const account = await h.add(3705);
+  const version = await keyVersion(h, account.id); h.requests.length = 0;
+  for (const page of [0, -1, 1.5, '1', 10001]) {
+    const result = await h.send({ type: 'account:keys:list', accountId: account.id, keyViewVersion: version, page });
+    assert.equal(result.ok, false); assert.equal(result.error.code, 'INVALID_MESSAGE');
+  }
+  for (const keyId of ['', '0', '../user/profile', '71?url=https://example.invalid', 71]) {
+    const result = await h.send({ type: 'account:key:reveal', accountId: account.id, keyViewVersion: version, keyId });
+    assert.equal(result.ok, false); assert.equal(result.error.code, 'INVALID_MESSAGE');
+  }
+  const stale = await h.send({ type: 'account:key:reveal', accountId: account.id, keyViewVersion: version + '-stale', keyId: '71' });
+  assert.equal(stale.ok, false); assert.equal(stale.error.code, 'CANCELLED');
+  assert.equal(h.requests.length, 0);
+});
+
+for (const fault of ['profile-owner', 'list-owner', 'detail-owner', 'detail-id']) {
+  test(`API key ownership checks fail closed for ${fault}`, async () => {
+    const secret = apiKeyFixture(3706);
+    let armed = false;
+    const h = await harness({ route: (request) => {
+      if (!armed) return;
+      if (request.path === '/user/profile' && fault === 'profile-owner') return response({ id: 9999, balance: 10 });
+      if (request.path.startsWith('/keys?')) return response(keyPage([{ ...secret, user_id: 9999 }]));
+      if (request.path === '/keys/71') return response({ ...secret, ...(fault === 'detail-owner' ? { user_id: 9999 } : { id: 72 }) });
+    } });
+    const account = await h.add(3706); armed = true; h.requests.length = 0;
+    const list = fault === 'list-owner';
+    const result = await h.send({ type: list ? 'account:keys:list' : 'account:key:reveal', accountId: account.id,
+      keyViewVersion: await keyVersion(h, account.id), page: 1, keyId: '71' });
+    assert.equal(result.ok, false);
+    assert.equal(JSON.stringify(result).includes(secret.key), false);
+    if (fault === 'profile-owner') assert.equal(h.requests.some((request) => request.path.startsWith('/keys')), false);
+    await assertKeysNotStored(h, [secret.key]);
+  });
+}
+
+for (const raw of ['', null, 123, 'abcd***efgh', 'abcdef...mnop', 'abcdef…mnop', 'short', '<img src=x onerror=1>']) {
+  test(`API key reveal rejects unavailable or malformed key ${String(raw)}`, async () => {
+    const h = await harness({ route: (request) => request.path === '/keys/71' ? response(apiKeyFixture(3707, { key: raw })) : undefined });
+    const account = await h.add(3707);
+    const result = await h.send({ type: 'account:key:reveal', accountId: account.id, keyViewVersion: await keyVersion(h, account.id), keyId: '71' });
+    assert.equal(result.ok, false); assert.equal(result.key, undefined);
+  });
+}
+
+for (const mutation of ['queue:stop', 'account:remove', 'account:toggle', 'reconnect']) {
+  test(`API key response cannot escape after ${mutation} while detail is in flight`, async () => {
+    const entered = deferred(); const release = deferred(); const key = apiKeyFixture(3708);
+    const h = await harness({ route: async (request) => {
+      if (request.path === '/keys/71') { entered.resolve(); await release.promise; return response(key); }
+    } });
+    const account = await h.add(3708);
+    const version = await keyVersion(h, account.id);
+    const reading = h.send({ type: 'account:key:reveal', accountId: account.id, keyViewVersion: version, keyId: '71' });
+    await entered.promise;
+    try {
+      if (mutation === 'reconnect') {
+        await h.send({ type: 'account:add' });
+        const tab = [...h.tabs.values()].at(-1); tab.token = 'synthetic-token-3708-reconnected';
+        h.profiles.set(tab.token, { id: 3708, username: 'Reconnected', balance: 10 });
+        await h.send({ type: 'account:capture' });
+        assert.equal((await h.send({ type: 'account:confirm', accountId: account.id })).ok, true);
+      } else assert.equal((await h.send({ type: mutation, accountId: account.id, enabled: true })).ok, true);
+    } finally { release.resolve(); }
+    const result = await reading;
+    assert.equal(result.ok, false); assert.equal(result.key, undefined);
+    assert.equal(result.error.code, 'CANCELLED');
+    if (mutation !== 'account:remove') assert.notEqual(await keyVersion(h, account.id), version);
+    await assertKeysNotStored(h, [key.key]);
+  });
+}
+
+test('API key view version survives balance publications and changes across worker recovery', async () => {
+  const h = await harness(); const account = await h.add(3709);
+  const version = await keyVersion(h, account.id);
+  await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
+  assert.equal(await keyVersion(h, account.id), version);
+  const recovered = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  assert.notEqual(await keyVersion(recovered, account.id), version);
+  assert.equal(recovered.requests.length, 0);
+});
+
+test('API key errors stay private and cannot replace automation outcomes or checkpoints', async () => {
+  const secret = 'xc_api_error_secret_3710_AAAA';
+  const h = await harness({ route: (request) => { if (request.path.startsWith('/keys')) throw new Error(secret); } });
+  const account = await h.add(3710, undefined, undefined, true);
+  h.lottery.set(account.token, { enabled: true, available_tickets: 0, daily_limit: 10, draws_today: 0 });
+  await h.send({ type: 'queue:start' }); await h.idle();
+  const before = (await h.state()).accounts[0]; const metadata = clone(h.chrome.storage.local.data['xingchi.accounts.v1']);
+  const result = await h.send({ type: 'account:key:reveal', accountId: account.id, keyViewVersion: await keyVersion(h, account.id), keyId: '71' });
+  assert.equal(result.ok, false); assert.equal(result.error.code, 'REQUEST_FAILED');
+  const after = (await h.idle()).accounts[0];
+  for (const field of ['lastResult', 'lastCheckedAt', 'spinPending', 'error', 'dashboard']) assert.deepEqual(after[field], before[field], field);
+  assert.deepEqual(h.chrome.storage.local.data['xingchi.accounts.v1'], metadata);
+  assert.equal(JSON.stringify(result).includes(secret), false);
+  await assertKeysNotStored(h, [secret]);
+});
+
+test('API key reads renew a verified session once and keep both credentials out of metadata', async () => {
+  const key = apiKeyFixture(3711); let expire = false;
+  const h = await harness({ route: (request) => {
+    if (request.path === '/auth/refresh') return response({ access_token: 'synthetic-token-3711-new', refresh_token: 'synthetic-refresh-3711-new' });
+    if (request.path === '/user/profile' && expire && request.token === 'synthetic-token-3711') return response(null, 401);
+    if (request.path === '/keys/71') return response(key);
+  } });
+  const account = await h.add(3711, undefined, undefined, false, 'synthetic-refresh-3711');
+  h.profiles.set('synthetic-token-3711-new', { id: 3711, username: 'Renewed', balance: 12 }); expire = true;
+  const version = await keyVersion(h, account.id); h.requests.length = 0;
+  const result = await h.send({ type: 'account:key:reveal', accountId: account.id, keyViewVersion: version, keyId: '71' });
+  assert.equal(result.ok, true); assert.equal(result.key, key.key);
+  assert.equal(h.requests.filter((request) => request.path === '/auth/refresh').length, 1);
+  assert.equal(h.requests.find((request) => request.path === '/keys/71').token, 'synthetic-token-3711-new');
+  assert.equal(h.chrome.storage.local.data[tokenKey(account.id)], 'synthetic-token-3711-new');
+  assert.equal(JSON.stringify([result, h.broadcasts]).includes('synthetic-refresh-3711'), false);
+  await assertKeysNotStored(h, [key.key]);
+});
+
+test('API key authentication failure expires only its saved account and never returns a key', async () => {
+  const h = await harness(); const first = await h.add(3712); const second = await h.add(3713);
+  const version = await keyVersion(h, first.id); h.profiles.delete(first.token); h.requests.length = 0;
+  const result = await h.send({ type: 'account:key:reveal', accountId: first.id, keyViewVersion: version, keyId: '71' });
+  assert.equal(result.ok, false); assert.equal(result.error.code, 'LOGIN_EXPIRED');
+  const after = await h.idle();
+  assert.equal(after.accounts.find((account) => account.accountId === first.id).status, 'expired');
+  assert.equal(after.accounts.find((account) => account.accountId === second.id).status, 'ready');
+  assert.equal(h.chrome.storage.local.data[tokenKey(first.id)], undefined);
+  assert.equal(h.chrome.storage.local.data[tokenKey(second.id)], second.token);
+  assert.equal(h.requests.some((request) => request.path.startsWith('/keys')), false);
+});
+
+test('API key queued behind a balance read is canceled by Stop before its first network request', async () => {
+  const entered = deferred(); const release = deferred(); let hold = false;
+  const h = await harness({ route: async (request) => {
+    if (hold && request.path === '/user/profile') { entered.resolve(); await release.promise; }
+  } });
+  const account = await h.add(3714); const version = await keyVersion(h, account.id); h.requests.length = 0; hold = true;
+  for (const listener of h.chrome.webRequest.onCompleted.listeners) listener(balanceSiteEvent());
+  await entered.promise;
+  const reading = h.send({ type: 'account:key:reveal', accountId: account.id, keyViewVersion: version, keyId: '71' });
+  for (let index = 0; index < 4; index++) await tick();
+  assert.equal((await h.send({ type: 'queue:stop' })).ok, true); release.resolve();
+  const result = await reading; await h.idle();
+  assert.equal(result.ok, false); assert.equal(result.error.code, 'CANCELLED');
+  assert.equal(h.requests.length, 1);
+});
+
+for (const broken of [null, { items: [], total: 0, page: 1, pages: 1 },
+  keyPage([apiKeyFixture(3715), apiKeyFixture(3715)]),
+  keyPage(Array.from({ length: 11 }, (_, index) => apiKeyFixture(3715, { id: index + 1 })))]) {
+  test(`API key list rejects malformed or duplicate pagination ${JSON.stringify(broken).slice(0, 40)}`, async () => {
+    const h = await harness({ route: (request) => request.path.startsWith('/keys?') ? response(broken) : undefined });
+    const account = await h.add(3715);
+    const result = await h.send({ type: 'account:keys:list', accountId: account.id, keyViewVersion: await keyVersion(h, account.id), page: 1 });
+    assert.equal(result.ok, false); assert.equal(result.error.code, 'BAD_RESPONSE');
+    await assertKeysNotStored(h, ['xc_api_secret_3715_AAAA']);
+  });
+}
+
+test('API key metadata also redacts the previous refresh token after session rotation', async () => {
+  let expire = false;
+  const oldRefresh = 'synthetic-refresh-3717-old';
+  const key = apiKeyFixture(3717, { name: oldRefresh });
+  const h = await harness({ route: (request) => {
+    if (request.path === '/auth/refresh') return response({ access_token: 'synthetic-token-3717-new', refresh_token: 'synthetic-refresh-3717-new' });
+    if (request.path === '/user/profile' && expire && request.token === 'synthetic-token-3717') return response(null, 401);
+    if (request.path.startsWith('/keys?')) return response(keyPage([key]));
+  } });
+  const account = await h.add(3717, undefined, undefined, false, oldRefresh);
+  h.profiles.set('synthetic-token-3717-new', { id: 3717, balance: 10 }); expire = true;
+  const result = await h.send({ type: 'account:keys:list', accountId: account.id, keyViewVersion: await keyVersion(h, account.id), page: 1 });
+  assert.equal(result.ok, true);
+  assert.equal(JSON.stringify(result).includes(oldRefresh), false, 'A rotated credential is still secret even after it leaves storage');
+});
+
+test('API key metadata redacts intermediate credentials when profile and list both renew', async () => {
+  let expire = false;
+  const middleAccess = 'intermediate_access_secret_3719_BBBB';
+  const middleRefresh = 'intermediate_refresh_secret_3719_BBBB';
+  const key = apiKeyFixture(3719, { name: `${middleAccess} ${middleRefresh}` });
+  const h = await harness({ route: (request) => {
+    if (!expire) return;
+    if (request.path === '/auth/refresh') return response(request.refreshToken === 'synthetic-refresh-3719-old'
+      ? { access_token: middleAccess, refresh_token: middleRefresh }
+      : { access_token: 'synthetic-token-3719-final', refresh_token: 'synthetic-refresh-3719-final' });
+    if (request.path === '/user/profile' && request.token === 'synthetic-token-3719') return response(null, 401);
+    if (request.path.startsWith('/keys?')) return request.token === middleAccess ? response(null, 401) : response(keyPage([key]));
+  } });
+  const account = await h.add(3719, undefined, undefined, false, 'synthetic-refresh-3719-old');
+  h.profiles.set(middleAccess, { id: 3719, balance: 10 });
+  h.profiles.set('synthetic-token-3719-final', { id: 3719, balance: 10 }); expire = true;
+  const result = await h.send({ type: 'account:keys:list', accountId: account.id, keyViewVersion: await keyVersion(h, account.id), page: 1 });
+  assert.equal(result.ok, true);
+  for (const credential of [middleAccess, middleRefresh]) assert.equal(JSON.stringify(result).includes(credential), false, 'Every credential used during this read must stay private');
+  assert.equal(h.requests.filter((request) => request.path === '/auth/refresh').length, 2);
+});
+
+test('API key views in other extension pages receive an invalidation even when Stop is idle', async () => {
+  const h = await harness(); const account = await h.add(3718);
+  const version = await keyVersion(h, account.id); h.broadcasts.length = 0;
+  assert.equal((await h.send({ type: 'queue:stop' })).ok, true);
+  assert.equal(h.broadcasts.some((message) => message.type === 'state:changed'
+    && message.state.accounts[0].keyViewVersion !== version), true, 'An idle Stop still clears previously revealed views in other open extension pages');
+});
+
+test('API key empty list is valid and does not turn into a fabricated key', async () => {
+  const h = await harness({ route: (request) => request.path.startsWith('/keys?') ? response(keyPage([])) : undefined });
+  const account = await h.add(3716);
+  const result = await h.send({ type: 'account:keys:list', accountId: account.id, keyViewVersion: await keyVersion(h, account.id), page: 1 });
+  assert.equal(result.ok, true); assert.deepEqual(result.items, []); assert.equal(result.total, 0); assert.equal(result.pages, 1);
 });
