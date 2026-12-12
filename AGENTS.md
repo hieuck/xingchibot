@@ -44,6 +44,10 @@ Nguồn: các câu trả lời trực tiếp trong phiên làm việc ngày 2026
 
 - Ngày 12/12/2026, người dùng xác nhận **v0.5.14 vẫn tạo hai tab** theo đúng chuỗi **nạp tiện ích bản mới → Chuyển tài khoản 1 → Chuyển tài khoản 2**, không nêu reload giữa hai lần chuyển. Kiểm thử extension MV3 cài thật xác nhận tab vừa tạo có `pendingUrl` đúng nguồn, `status: loading` nhưng chưa có `url`; kiểm tra origin quá sớm làm mất ownership trước khi ghi dấu. Đây là lỗi khác mà kiểm thử 0.5.14 chưa phủ. Tiếp tục phạm vi một tab bot đã chốt; chỉ cho phép URL chưa commit trong lúc nhận tab đang tải đúng nguồn, kiểm tra chặt lại sau tải trước ghi dấu và thay phiên. Không nới kiểm tra tab đã sở hữu hoặc thêm quyền trình duyệt.
 
+- Ngày 12/12/2026, người dùng chọn **Commit, push và đăng GitHub Release v0.5.15** với ba commit cho tab nguồn, popup và bản phát hành. Ba commit đã push; annotated tag `v0.5.15` trỏ tới `e867f1d0ac456fe03cdab9c8b0043a7337e647a8`. Không dời/tạo lại tag hoặc thay ZIP đã kiểm chứng khi bổ sung biên bản sau tag.
+
+- Trong công tác release readiness 0.5.15, người dùng chọn **Chỉ đánh giá v0.5.15 lần này** và **Giữ chưa cấp phép**. Không thêm CI/workflow, không tự cấp MIT/Apache hoặc giấy phép mã nguồn mở. Dùng CLI của `adamblansett/release-readiness-action` ghim commit `40bf5315fb09626dc880fc3caebf773c8ffa68c9`; raw report vẫn FAIL, phân loại riêng 10 fixture test giả, yêu cầu lockfile không áp dụng khi đã xác minh không dependency, giấy phép/CI theo đúng lựa chọn này. Chỉ chấp nhận có ngoại lệ cho cây tag đã rà; không tự bỏ qua finding mới hoặc tuyên bố action/CI xanh. Chi tiết thực thi ở [QA.md](docs/QA.md).
+
 ## Trạng thái
 
 Đã triển khai và xác minh bản **0.5.6** theo đủ sáu mục đã chọn: worker/bridge và giao diện có regression đỏ/xanh; review độc lập đã xử lý các race cụ thể; `npm test` đạt **218/218**, kiểm tra cú pháp và whitespace đạt. ZIP đã được đối chiếu độc lập đủ 15 entry, CRC và từng byte nguồn; bằng chứng và SHA-256 được ghi trong [QA.md](docs/QA.md). Chưa chạy kiểm chứng trực tiếp trên Chrome/tài khoản thật của người dùng.
