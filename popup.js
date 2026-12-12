@@ -404,6 +404,9 @@
 
     const busy = Boolean(account.busy) || pendingActions.has(account.accountId);
     const queueBusy = state.queue?.running === true || state.accounts.some((item) => item.busy);
+    const manualBusy = pendingActions.has(account.accountId) || pendingActions.has('stop')
+      || state.queue?.running === true || state.queue?.stopping === true
+      || state.accounts.some((item) => item.busy && item.busyKind !== 'balance');
     refs.card.setAttribute('aria-busy', String(busy));
     refs.enable.checked = account.enabled === true;
     refs.enable.disabled = !connected || pendingActions.has(account.accountId);
@@ -418,7 +421,7 @@
     refs.spinRecovery.hidden = account.spinPending !== true || account.spinEnabled !== true;
     refs.resumeSpin.disabled = !connected || !hasSession(account) || busy || queueBusy;
     refs.resumeSpin.setAttribute('aria-label', `Tiếp tục spin cho ${name}, ID ${account.accountId}, sau khi kiểm tra lịch sử quay`);
-    refs.refresh.disabled = !connected || !hasSession(account) || busy || queueBusy;
+    refs.refresh.disabled = !connected || !hasSession(account) || manualBusy;
     const canSwitch = hasSession(account);
     if (refs.switch) {
       refs.switch.textContent = canSwitch ? 'Chuyển tài khoản' : 'Đăng nhập lại';
@@ -428,7 +431,7 @@
         : `Đăng nhập lại ${name}, ID ${account.accountId}`);
     }
     refs.refresh.setAttribute('aria-label', `Làm mới ${name}, ID ${account.accountId}`);
-    refs.run.disabled = !connected || !hasSession(account) || busy || queueBusy || account.enabled !== true || dashboard.checkin?.enabled === false;
+    refs.run.disabled = !connected || !hasSession(account) || manualBusy || account.enabled !== true || dashboard.checkin?.enabled === false;
     refs.run.setAttribute('aria-label', `Kiểm tra & điểm danh ${name}, ID ${account.accountId}`);
     refs.run.title = account.enabled === true ? 'Kiểm tra trạng thái trước; chỉ nhận nếu chưa nhận hôm nay.' : 'Bật điểm danh cho tài khoản này trước khi chạy.';
     refs.remove.disabled = !connected || pendingActions.has(account.accountId);

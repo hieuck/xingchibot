@@ -407,13 +407,14 @@ test('automation controls preserve account-specific messages and queue advances 
   assert.equal(app.el('stop-queue').disabled, false);
 });
 
-test('balance-only reads keep Start All clickable while Stop and account locks stay available', async () => {
+test('balance-only reads keep Start All and per-account actions clickable while Stop stays available', async () => {
   const initial = baseState([readyAccount({ busy: true, busyKind: 'balance' })]);
   const app = popup({ initial });
   await flush();
   assert.equal(app.el('start-all').disabled, false, 'A passive balance read must not block explicit automation');
   assert.equal(app.el('stop-queue').disabled, false);
-  assert.equal(app.el('accounts').children[0].querySelector('.refresh-account').disabled, true);
+  assert.equal(app.el('accounts').children[0].querySelector('.refresh-account').disabled, false);
+  assert.equal(app.el('accounts').children[0].querySelector('.run-checkin').disabled, false);
   assert.match(app.el('queue-status').textContent, /số dư/);
   app.el('start-all').dispatch('click');
   await flush();
@@ -426,6 +427,87 @@ test('balance-only reads keep Start All clickable while Stop and account locks s
   assert.equal(app.el('start-all').disabled, true, 'Do not restart while Stop is pending');
   app.publish({ ...initial, queue: { running: true, mode: 'automation' } });
   assert.equal(app.el('start-all').disabled, true, 'Do not start another queue while one is reserved');
+});
+
+for (const [selector, type] of [['.refresh-account', 'account:refresh'], ['.run-checkin', 'checkin:run']]) {
+  for (const reading of ['same-account', 'other-account']) {
+    test(`popup manual ${type} remains clickable behind ${reading} balance work and coalesces pending clicks`, async () => {
+      const idle = baseState([readyAccount(), readyAccount({ accountId: '84', label: 'Second account' })]);
+      const initial = baseState(idle.accounts.map((account, index) => ({ ...account,
+        busy: index === (reading === 'same-account' ? 0 : 1), busyKind: 'balance',
+      })));
+      const completion = deferred();
+      const app = popup({ initial, handle: (message) => message.type === type ? completion.promise : { ok: true, state: initial } });
+      await flush();
+      const card = app.el('accounts').children[0];
+      const button = card.querySelector(selector);
+      assert.equal(button.disabled, false);
+      button.dispatch('click'); button.dispatch('click');
+      await flush();
+      assert.deepEqual(app.messages.filter((message) => message.type === type), [{ type, accountId: '42' }]);
+      assert.equal(card.querySelector('.refresh-account').disabled, true, 'An accepted manual action locks both buttons');
+      assert.equal(card.querySelector('.run-checkin').disabled, true);
+      app.publish(idle);
+      assert.equal(button.disabled, true, 'An idle broadcast must not release an in-flight command');
+      completion.resolve({ ok: true, state: idle });
+      await flush();
+      assert.equal(card.querySelector('.refresh-account').disabled, false);
+      assert.equal(card.querySelector('.run-checkin').disabled, false);
+      assert.equal(app.messages.some(({ type }) => type === 'automation:wake'), false);
+    });
+  }
+}
+
+test('popup manual actions keep locks for active queues, stopping, unknown work and account eligibility', async () => {
+  const app = popup({ initial: baseState([readyAccount()]) }); await flush();
+  for (const next of [
+    { ...baseState([readyAccount()]), queue: { running: true, mode: 'automation' } },
+    { ...baseState([readyAccount()]), queue: { running: false, stopping: true } },
+    ...['refresh', 'checkin', 'automation', undefined].map((busyKind) => baseState([
+      readyAccount(), readyAccount({ accountId: '84', busy: true, busyKind }),
+    ])),
+    baseState([readyAccount({ status: 'expired' })]),
+  ]) {
+    app.publish(next);
+    const card = app.el('accounts').children[0];
+    for (const selector of ['.refresh-account', '.run-checkin']) {
+      assert.equal(card.querySelector(selector).disabled, true);
+      card.querySelector(selector).dispatch('click');
+    }
+  }
+  assert.equal(app.messages.some(({ type }) => type === 'account:refresh' || type === 'checkin:run'), false);
+  for (const changes of [{ enabled: false }, { dashboard: { checkin: { enabled: false } } }]) {
+    app.publish(baseState([readyAccount(changes)]));
+    const card = app.el('accounts').children[0];
+    assert.equal(card.querySelector('.refresh-account').disabled, false);
+    assert.equal(card.querySelector('.run-checkin').disabled, true);
+    card.querySelector('.run-checkin').dispatch('click');
+  }
+  assert.equal(app.messages.some(({ type }) => type === 'checkin:run'), false);
+});
+
+test('popup manual actions stay locked from the Stop click until its acknowledgement', async () => {
+  const initial = baseState([readyAccount({ busy: true, busyKind: 'balance' })]);
+  const idle = baseState([readyAccount()]);
+  const stopped = deferred();
+  const app = popup({ initial, handle: (message) => message.type === 'queue:stop' ? stopped.promise : { ok: true, state: initial } });
+  await flush();
+  const card = app.el('accounts').children[0];
+  app.el('stop-queue').dispatch('click');
+  for (const next of [initial, idle]) {
+    app.publish(next);
+    for (const selector of ['.refresh-account', '.run-checkin']) {
+      const button = card.querySelector(selector);
+      assert.equal(button.disabled, true, 'Stop must lock manual actions before the worker publishes stopping');
+      button.dispatch('click');
+    }
+  }
+  assert.equal(app.messages.filter(({ type }) => type === 'queue:stop').length, 1);
+  assert.equal(app.messages.some(({ type }) => type === 'account:refresh' || type === 'checkin:run'), false);
+  stopped.resolve({ ok: true, state: idle });
+  await flush();
+  assert.equal(card.querySelector('.refresh-account').disabled, false);
+  assert.equal(card.querySelector('.run-checkin').disabled, false);
 });
 
 test('popup opens the aggregate dashboard without a follow-up automation wake', async () => {
