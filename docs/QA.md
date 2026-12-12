@@ -2,6 +2,50 @@
 
 Bản ghi 0.1.0 dưới đây được lập ngày 27/11/2026 từ tệp lúc đó có tại `E:\GitHub\xingchibot`; thời điểm ghi nhận chưa có metadata Git. Với bản 0.2.0, source đang ở checkout Git có thay đổi chưa commit. SHA-256 của gói xác định chính xác artifact được xác minh trong từng bản ghi.
 
+## Ma trận kiểm chứng quy chuẩn release đã duyệt — 12/12/2026
+
+Nguồn tiêu chí: [quy chuẩn release đã được chủ repo duyệt](superpowers/specs/2026-12-12-release-policy-design.md), áp dụng từ nhiệm vụ release tiếp theo. Registry này ánh xạ bằng chứng, không tự cấp trạng thái đạt cho bản tiếp theo. Snapshot đối chiếu là commit `e867f1d0ac456fe03cdab9c8b0043a7337e647a8` của 0.5.15; công tác thiết kế và ban hành tài liệu chỉ đọc nguồn/tài liệu, **không chạy lại test hoặc website thật**.
+
+### Điểm chạy và tài sản test
+
+| Nhóm | Level / purpose | Vị trí và lệnh | Ranh giới / đánh giá |
+| --- | --- | --- | --- |
+| Worker, phiên và scheduler | unit, integration / rule protection, regression protection | [worker.test.mjs](../tests/worker.test.mjs), `npm test` | Worker trong VM, Chrome/API tổng hợp; required |
+| Popup, dashboard, API key | unit, integration / critical path, regression protection | [popup.test.mjs](../tests/popup.test.mjs), [dashboard.test.mjs](../tests/dashboard.test.mjs), [api-keys.test.mjs](../tests/api-keys.test.mjs), `npm test` | DOM/runtime/clipboard giả; required |
+| Helper đăng nhập/đăng ký | unit, integration / critical path, regression protection | [login-helper.test.mjs](../tests/login-helper.test.mjs), [register-helper.test.mjs](../tests/register-helper.test.mjs), `npm test` | DOM/CAPTCHA/session giả; required |
+| Nhật ký và release assets | unit, integration / rule protection | [insights.test.mjs](../tests/insights.test.mjs), [release.test.mjs](../tests/release.test.mjs), `npm test` | Dữ liệu giả; file runtime thật; required |
+| Manifest, syntax và ZIP | integration / specialized protection | [check.mjs](../tools/check.mjs), [package.mjs](../tools/package.mjs); `npm run check`, `npm run package` | File thật; packager cần Windows PowerShell; required |
+| Smoke tổng hợp đã có | smoke / critical path | [browser-smoke.py](../tools/browser-smoke.py); `python tools/browser-smoke.py --browser <exe> --output <ignored-dir>` khi đã có Playwright | possibly stale: gắn root repo, mở popup trong tab, chưa được xác minh cho baseline ZIP/toolbar của chuẩn mới; không tự tính là gate đạt |
+| Native hai browser, live, upgrade/rollback | E2E, smoke / critical path, specialized protection | Theo thủ tục REL-04/05/08; chưa có một runner bền đã kiểm bao phủ đầy đủ | Một số probe Edge cục bộ có bằng chứng; baseline mới còn missing/unverified |
+
+Không có hợp đồng API do repo kiểm soát để xác minh phía provider. Test consumer dùng fixture và xác nhận website thật không được ghi thành contract test của cả hai phía. Không xóa hoặc thay test bị nghi cũ trước khi review lại.
+
+### Required test points
+
+Mã và trạng thái chuẩn: `covered`, `unverified`, `missing`, `in progress`, `not applicable`. `covered` dưới đây chỉ nói đúng lớp và snapshot ghi trong cột bằng chứng, không có nghĩa toàn bộ REL đã đạt. Tiêu chí hành vi gốc do tài liệu thiết kế sở hữu.
+
+| TEST-ID / nguồn | Input và kết quả cần quan sát | Level / purpose / nhóm chạy | Vị trí và bằng chứng 0.5.15 | State |
+| --- | --- | --- | --- | --- |
+| TEST-REL-001 / REL-03 | Candidate sạch; đủ bộ test bắt buộc được chạy và exit 0, version/quyền đúng | unit, integration / rule protection / default | `npm test`, `npm run check`; 435/435 và check đạt từ snapshot commit, không fail/skip/cancel | covered |
+| TEST-REL-002 / REL-02/04 | Nạp mới → chuyển acc 1 → 2 với URL ban đầu chưa commit; giữ đúng một tab bot/đúng phiên, từ chối tab ngoài nguồn | integration / regression protection / default | [worker.test.mjs](../tests/worker.test.mjs), `node --test --test-name-pattern="managed source tab" tests/worker.test.mjs` hoặc toàn `npm test`; ca dương đỏ trước sửa rồi xanh, ca từ chối đạt; chỉ lớp VM | covered |
+| TEST-REL-003 / REL-06 | Key/phiên khác nhau, hủy/rotation; credential không lọt state/storage/log/broadcast không được phép, đúng resource từng acc | integration / specialized protection / default | Các suite worker/API-key/UI; `npm test`; kết quả full suite và audit được ghi trong lịch sử, không phải chứng nhận không có mọi loại secret | covered |
+| TEST-REL-004 / REL-04 | ZIP cài thật trên Chrome Stable; toolbar popup, hai tài khoản, stop/restart và baseline đủ | E2E, smoke / critical path / native | Chưa có thực thi Chrome cho candidate cuối; không dùng Edge thay | missing |
+| TEST-REL-005 / REL-04 | Cùng baseline native trên Edge Stable | E2E, smoke / critical path / native | Edge 159 MV3 cùng ZIP đã thành công cho chuỗi switch; chưa đủ toolbar/baseline/kênh Stable được xác nhận | unverified |
+| TEST-REL-006 / REL-05 | Chủ repo xác nhận luồng login/session/API bị sửa trên website thật, gắn đúng commit/ZIP/browser/time | E2E / critical path / owner-live | Chưa có xác nhận live của candidate cuối; agent không thực hiện thay bằng credential thật | unverified |
+| TEST-REL-007 / REL-04 | Nâng từ bản ổn định trước với dữ liệu giả; giữ danh tính/opt-in/intent và không phát lại tác vụ | E2E / regression protection / native-upgrade | Có regression reload/owner; chưa có rehearsal nâng cấp đầy đủ hai browser | missing |
+| TEST-REL-008 / REL-08 | Quay về artifact trước trên dữ liệu giả; không mất dữ liệu hoặc phát lại intent | E2E / specialized protection / native-recovery | Chưa có rehearsal rollback theo chuẩn mới | missing |
+| TEST-REL-009 / REL-07/09 | ZIP cuối/asset tải lại có allowlist không trùng, CRC, source/version/tag/hash khớp | integration / specialized protection / package-remote | `npm run package` và đối chiếu độc lập đã chạy; 16 entry, public download khớp SHA-256 đã công bố; không có runner xác minh remote bền trong tracked tools | covered |
+| TEST-REL-010 / REL-01/10 | Thiếu check, receipt cũ hoặc candidate đổi phải bị từ chối; biên bản đủ thông tin và thủ tục chạy lại tìm được | integration / rule protection / release-decision | Chưa có bộ kiểm evidence đầy đủ; raw/harness hiện chủ yếu nằm scratch; checklist tay chỉ được tính khi đã thực hiện và có biên bản | missing |
+
+Tổng **10 điểm bắt buộc**: 4 covered ở lớp đã nêu, 2 unverified, 4 missing; không có mục not applicable trong 10 điểm này. Không thống kê lại từng hàm test hoặc dùng tổng 435 để suy ra 10 điểm đều đạt. Tài sản possibly stale là ứng viên cần review, không phải đã chứng minh hỏng.
+
+### Phần kiểm tay và thứ tự bổ sung
+
+- REL-04: nếu chưa tự động được toolbar/upgrade/restart, thực hiện trên profile tổng hợp riêng ở cả hai browser; ghi từng case, version, ZIP hash, kết quả và người quan sát. Không có môi trường thì NOT_RUN.
+- REL-05: chủ repo tự kiểm website thật vì agent không nhận credential/profile và không tự gửi giao dịch; chỉ nhận tóm tắt kết quả. Các bước cụ thể được chuẩn bị cho candidate cần xác nhận.
+- Ưu tiên: hoàn thiện TEST-REL-004/005/007/008 và thủ tục chạy lại; chuẩn bị phiếu live cho TEST-REL-006; bổ sung kiểm quyết định TEST-REL-010. Đây là khoảng thiếu, **chưa được triển khai** trong công tác tài liệu.
+- Khi thay nguồn/test/công cụ/permission hoặc luồng nhạy cảm, cập nhật các TEST-ID bị ảnh hưởng và bằng chứng. Không mặc định kết quả 0.5.15 áp cho bản sau; không yêu cầu quét lại toàn hệ thống test khi chỉ sửa tài liệu không liên quan.
+
 ## Release readiness 0.5.15 — 12/12/2026
 
 - Phạm vi được người dùng bấm chọn: **Chỉ đánh giá v0.5.15 lần này**, **Giữ chưa cấp phép**. Không cài workflow CI, không cấp giấy phép mã nguồn mở; đây là chính sách cho lượt đánh giá, không phải finding đã tự biến mất. [Commit phát hành](https://github.com/hieuck/xingchibot/commit/e867f1d0ac456fe03cdab9c8b0043a7337e647a8) gắn annotated tag `v0.5.15`; biên bản bổ sung ở commit sau không dời tag hoặc thay ZIP.
