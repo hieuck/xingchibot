@@ -46,6 +46,64 @@ Tổng **10 điểm bắt buộc**: 4 covered ở lớp đã nêu, 2 unverified,
 - Ưu tiên: hoàn thiện TEST-REL-004/005/007/008 và thủ tục chạy lại; chuẩn bị phiếu live cho TEST-REL-006; bổ sung kiểm quyết định TEST-REL-010. Đây là khoảng thiếu, **chưa được triển khai** trong công tác tài liệu.
 - Khi thay nguồn/test/công cụ/permission hoặc luồng nhạy cảm, cập nhật các TEST-ID bị ảnh hưởng và bằng chứng. Không mặc định kết quả 0.5.15 áp cho bản sau; không yêu cầu quét lại toàn hệ thống test khi chỉ sửa tài liệu không liên quan.
 
+<a id="release-evidence-template"></a>
+
+## Mẫu biên bản release theo candidate
+
+Dùng cho nhiệm vụ release tiếp theo theo [RELEASING](RELEASING.md) và [quy chuẩn](superpowers/specs/2026-12-12-release-policy-design.md). Đây là **mẫu trống, không phải một lần test**. Sao chép thành mục cho version thực tế, điền giá trị đã quan sát; không thay biên bản lịch sử bên dưới. Bản bổ sung tài liệu này không chạy lại test/native/live cho v0.5.15.
+
+Trạng thái của một lần kiểm: `PASS`, `FAIL`, `NOT_RUN`, `NOT_APPLICABLE`. Mọi mục mặc định `NOT_RUN`; N/A cần lý do kỹ thuật theo phạm vi, không dùng cho thiếu môi trường. Các từ covered/unverified/missing trong registry phía trên mô tả độ phủ, không thay kết quả từng candidate.
+
+### Candidate và môi trường
+
+- Version và lỗi/tính năng, kết quả mong đợi, phạm vi thay đổi: `<điền>`.
+- Candidate commit; tag dự kiến/đã tạo và commit peel; commit tài liệu nếu khác: `<điền>`.
+- ZIP giữ để upload: `<tên, số byte, SHA-256, nguồn build, tool/version>`.
+- Windows/Node; Chrome Stable và Edge Stable version đầy đủ, cách xác nhận kênh: `<điền>`.
+- Profile/trang/tài khoản tổng hợp, cách cô lập production; người quan sát/thời điểm: `<điền>`.
+- Link TEST-ID/thủ tục hoặc harness đủ để chạy lại từ checkout khác: `<điền>`.
+
+### Kết quả trước tạo tag/nháp
+
+Tham chiếu tiêu chí của từng TEST-ID trong registry và REL tương ứng; không chỉ điền số test. Mỗi kết quả ghi command/exit code hoặc case/bước/kết quả quan sát, candidate hash, thời điểm và người thực hiện.
+
+| Điểm kiểm | Trạng thái ban đầu | Bằng chứng/lý do N/A |
+| --- | --- | --- |
+| TEST-REL-001 — nguồn và check | NOT_RUN | `<lệnh, môi trường, kết quả, không thiếu/skip điểm bắt buộc>` |
+| TEST-REL-002 — regression lỗi thực tế | NOT_RUN | `<trước/sau, điều kiện lỗi, phạm vi đã phủ>` |
+| TEST-REL-003 — credential và isolation | NOT_RUN | `<suite/probe/thủ tục và đúng lớp đã kiểm>` |
+| TEST-REL-004 — Chrome Stable native | NOT_RUN | `<ZIP/hash, từng case REL-04, toolbar thật>` |
+| TEST-REL-005 — Edge Stable native | NOT_RUN | `<ZIP/hash, từng case REL-04, toolbar thật>` |
+| TEST-REL-006 — chủ repo kiểm live khi bắt buộc | NOT_RUN | `<case PASS/FAIL, browser, thời điểm, đúng commit/hash; không credential>` |
+| TEST-REL-007 — nâng cấp | NOT_RUN | `<bản trước, dữ liệu tổng hợp, hai browser, kết quả giữ dữ liệu/intent>` |
+| TEST-REL-008 — khôi phục | NOT_RUN | `<artifact trước/hash, thủ tục đã thử, kết quả>` |
+| TEST-REL-009 — phần ZIP/source trước remote | NOT_RUN | `<allowlist/không trùng/CRC/byte/version/quyền/hash>` |
+| TEST-REL-010 — phần đầy đủ hồ sơ trước remote | NOT_RUN | `<đối chiếu mọi check mong đợi/receipt còn phù hợp, cách chạy lại>` |
+
+Security REL-06 bổ sung:
+
+- Phần stage và ZIP đã rà: `NOT_RUN`; scanner/version/SHA/config/raw report cục bộ, phạm vi và cách phân loại: `<điền>`.
+- Finding mở/đã xử lý/báo nhầm: `<liệt kê rule/file/fingerprint gắn commit và lý do, không giá trị secret>`.
+- Review nhạy cảm: `NOT_RUN`; phạm vi/commit/reviewer/finding cuối: `<điền>`.
+- Dependency/lockfile/audit, permission/host/CSP và thay đổi privacy: `NOT_RUN`; lý do N/A hoặc bằng chứng: `<điền>`.
+
+**Quyết định đủ điều kiện tạo tag/nháp:** `CHƯA ĐỦ`. Chỉ đổi khi mọi gate trước remote áp dụng PASS, N/A hợp lệ và không finding mở. Các phần tải asset nháp/public dưới đây chưa thể có ở mốc này, không được điền PASS trước.
+
+### Kiểm remote nháp trước công bố
+
+- Remote/main không xung đột; annotated tag đúng candidate; release/asset ID và `draft=true`: `NOT_RUN`.
+- TEST-REL-009 — asset nháp tải lại: `NOT_RUN`; size/hash/CRC/content/source/URL/công cụ/thời điểm: `<điền>`.
+- TEST-REL-010 — đối chiếu nguồn/ZIP/notes và hồ sơ không đổi sau kiểm: `NOT_RUN`.
+- **Quyết định chuyển nháp sang công khai:** `GIỮ NHÁP`. Chỉ cho phép khi các phần trước và nháp áp dụng đã đạt; quyền theo REL-01 nằm trong nhiệm vụ release đang được thực hiện.
+
+### Sau công bố — điều kiện kết thúc nhiệm vụ
+
+- `draft=false`, `prerelease=false`, latest phù hợp, tag peel đúng candidate: `NOT_RUN`.
+- TEST-REL-009 — tải asset public qua link công khai, size/hash/CRC/content/source khớp: `NOT_RUN`.
+- TEST-REL-010 — biên bản cuối tự đủ thông tin, link tải/QA/review và giới hạn đúng: `NOT_RUN`.
+- URL release/download, thời điểm và người kiểm, kết quả/công cụ: `<điền>`.
+- **Kết luận hoàn tất:** `CHƯA HOÀN TẤT`. Nếu đã public nhưng kiểm cuối thất bại, ghi sự cố và xử lý theo REL-08; không tự thay ZIP/tag hoặc gọi toàn bộ PASS.
+
 ## Release readiness 0.5.15 — 12/12/2026
 
 - Phạm vi được người dùng bấm chọn: **Chỉ đánh giá v0.5.15 lần này**, **Giữ chưa cấp phép**. Không cài workflow CI, không cấp giấy phép mã nguồn mở; đây là chính sách cho lượt đánh giá, không phải finding đã tự biến mất. [Commit phát hành](https://github.com/hieuck/xingchibot/commit/e867f1d0ac456fe03cdab9c8b0043a7337e647a8) gắn annotated tag `v0.5.15`; biên bản bổ sung ở commit sau không dời tag hoặc thay ZIP.
