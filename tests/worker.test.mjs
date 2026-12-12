@@ -41,7 +41,7 @@ function storageArea(initial = {}) {
   };
 }
 
-async function harness({ local = {}, session = {}, alarms: initialAlarms = [], route, timeoutRequests = false, localAccessLevel = true, sessionAccessLevel = true, notificationsGranted = false, initialTime = '2026-11-27T09:00:00Z', deferTabLoad = false, legacyAuthToken = null } = {}) {
+async function harness({ local = {}, session = {}, tabs: initialTabs = [], alarms: initialAlarms = [], route, timeoutRequests = false, localAccessLevel = true, sessionAccessLevel = true, notificationsGranted = false, initialTime = '2026-11-27T09:00:00Z', deferTabLoad = false, legacyAuthToken = null } = {}) {
   let now = Date.parse(initialTime);
   let nextTab = 10;
   const requests = [];
@@ -53,7 +53,8 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
     const updates = [];
     const injected = [];
     const actions = [];
-  const tabs = new Map();
+  const tabs = new Map(initialTabs.map((tab) => [tab.id, clone(tab)]));
+  nextTab = Math.max(nextTab, ...initialTabs.map((tab) => tab.id + 1));
   const alarms = new Map(initialAlarms.map((alarm) => [alarm.name, clone(alarm)]));
   const profiles = new Map();
   const claimed = new Map();
@@ -91,13 +92,18 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
       async update(id, options) {
         const tab = tabs.get(id);
         if (!tab) throw new Error('No tab');
-        if (options?.url) tab.url = options.url;
+        if (options?.url) { tab.url = options.url; tab.token = null; tab.refreshToken = null; }
         if (options?.url) applySiteRedirect(tab);
         updates.push(tab.url);
         actions.push(`update:${id}:${tab.url}`);
+        if (options?.url) completeNavigation(tab);
         return clone(tab);
       },
-      async reload(id) { reloads.push(id); actions.push(`reload:${id}`); },
+      async reload(id) {
+        if (!tabs.has(id)) throw new Error('No tab');
+        reloads.push(id); actions.push(`reload:${id}`);
+        completeNavigation(tabs.get(id));
+      },
       async query(queryInfo) {
         const pattern = queryInfo?.url;
         return [...tabs.values()]
@@ -131,15 +137,23 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
           const store = tab?.store ?? new Map();
           const sandbox = { localStorage: {
             getItem: (k) => (store.has(k) ? store.get(k) : null),
-            setItem: (k, v) => store.set(k, v),
-            removeItem: (k) => store.delete(k),
+            setItem: (k, v) => { store.set(k, v); if (k === 'auth_token' || k === 'refresh_token') actions.push(`auth-write:${tab.id}`); },
+            removeItem: (k) => { store.delete(k); if (k === 'auth_token' || k === 'refresh_token') actions.push(`auth-clear:${tab.id}`); },
             clear: () => store.clear(),
           } };
           const fnAsText = fn.toString();
-          const runner = new Function('localStorage', `"use strict"; return (${fnAsText});`);
-          try { runner(sandbox.localStorage)(...(injection.args || [])); } catch { /* ignore */ }
+          const runner = new Function('localStorage', 'location', 'sessionStorage', `"use strict"; return (${fnAsText});`);
+          const tabSession = tab.sessionStore ??= new Map();
+          const sessionStorage = {
+            getItem: (k) => tabSession.get(k) ?? null,
+            setItem: (k, v) => tabSession.set(k, String(v)),
+            removeItem: (k) => tabSession.delete(k),
+            clear: () => tabSession.clear(),
+          };
+          const result = runner(sandbox.localStorage, new URL(tab?.url || 'https://example.invalid'), sessionStorage)(...(injection.args || []));
+          return [{ result, ...(tab.documentId ? { documentId: tab.documentId } : {}) }];
         }
-        return { result: undefined };
+        return [{ result: undefined }];
       },
     },
     alarms: {
@@ -153,8 +167,15 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
   // auth_token is still in the tab's localStorage (mirrors the real site redirect).
   function applySiteRedirect(tab) {
     if (tab.url.includes('/register') && tab.store.has('auth_token')) {
-      tab.url = '/login?redirect=/dashboard';
+      tab.url = 'https://xingchiapi.com/login?redirect=/dashboard';
     }
+  }
+
+  function completeNavigation(tab) {
+    tab.status = 'loading';
+    for (const listener of chrome.tabs.onUpdated.listeners) listener(tab.id, { status: 'loading' }, clone(tab));
+    tab.status = 'complete';
+    for (const listener of chrome.tabs.onUpdated.listeners) listener(tab.id, { status: 'complete' }, clone(tab));
   }
 
   if (!localAccessLevel) delete chrome.storage.local.setAccessLevel;
@@ -241,7 +262,7 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
   async function add(id, token = `synthetic-token-${id}`, label, enabled = false, refreshToken = null) {
       profiles.set(token, { id, username: `Synthetic ${id}`, email: `synthetic-${id}@example.invalid`, balance: 10, token: 'server-echo-secret' });
       assert.equal((await send({ type: 'account:add' })).ok, true);
-      const tab = [...tabs.values()].at(-1);
+      const tab = tabs.get((await state()).pending.tabId);
       assert.equal(tab.url, 'https://xingchiapi.com/login');
       tab.token = token;
       tab.refreshToken = refreshToken;
@@ -276,6 +297,452 @@ async function harness({ local = {}, session = {}, alarms: initialAlarms = [], r
 
 function response(data, status = 200) {
   return { ok: status >= 200 && status < 300, status, async json() { return { code: status === 200 ? 0 : status, data }; } };
+}
+
+test('managed source tab reuses one tab across confirmed adds and quick registrations', async () => {
+  const h = await harness();
+  await h.add(8201); await h.add(8202); await h.add(8203);
+  assert.equal(h.tabs.size, 1, 'confirmed adds must keep using the bot-owned tab');
+  const tabId = [...h.tabs.keys()][0];
+  for (let n = 0; n < 3; n++) {
+    assert.equal((await h.send({ type: 'account:register', email: 'synthetic@example.invalid', password: 'synthetic-password' })).ok, true);
+    assert.equal((await h.state()).pending.tabId, tabId);
+  }
+  assert.equal(h.tabs.size, 1);
+  assert.ok(h.registerStarts.every((start) => start.tabId === tabId));
+});
+
+for (const initialUrl of [undefined, '', 'about:blank']) {
+  test(`managed source tab waits for the first committed URL before two sequential account switches: ${initialUrl === undefined ? 'missing' : initialUrl || 'empty'}`, async () => {
+    const h = await harness({ local: {
+      'xingchi.accounts.v1': ['8501', '8502'].map((id) => ({ accountId: id, identity: { id }, enabled: false, spinEnabled: false })),
+      [tokenKey('8501')]: 'synthetic-token-8501', [tokenKey('8502')]: 'synthetic-token-8502',
+    } });
+    await h.state();
+    const create = h.chrome.tabs.create;
+    h.chrome.tabs.create = async (options) => {
+      const created = await create(options);
+      const tab = h.tabs.get(created.id);
+      tab.url = initialUrl; tab.pendingUrl = options.url; tab.status = 'loading';
+      const uncommitted = clone(tab);
+      void tick().then(async () => {
+        for (const listener of [...h.chrome.tabs.onUpdated.listeners]) listener(tab.id, { status: 'loading' }, clone(tab));
+        await tick();
+        tab.url = options.url; delete tab.pendingUrl;
+        h.completeTab(tab.id);
+      });
+      return uncommitted;
+    };
+    const first = await h.send({ type: 'account:switch', accountId: '8501' });
+    await tick();
+    const second = await h.send({ type: 'account:switch', accountId: '8502' });
+    await tick();
+    assert.equal(h.tabs.size, 1, 'Two switches after loading the extension must keep the first bot tab');
+    assert.equal(first.ok, true); assert.equal(second.ok, true);
+    assert.equal([...h.tabs.values()][0].store.get('auth_token'), 'synthetic-token-8502');
+    assert.equal(h.requests.length, 0);
+  });
+}
+
+for (const type of ['account:add', 'account:register', 'account:relogin']) {
+  test(`managed source tab waits for its uncommitted initial document for ${type}`, async () => {
+    const h = await harness({ local: { 'xingchi.accounts.v1': [{ accountId: '8503', identity: { id: '8503' }, enabled: false }] } });
+    await h.state();
+    const create = h.chrome.tabs.create;
+    h.chrome.tabs.create = async (options) => {
+      const created = await create(options); const tab = h.tabs.get(created.id);
+      delete tab.url; tab.pendingUrl = options.url; tab.status = 'loading';
+      const uncommitted = clone(tab);
+      void tick().then(() => { tab.url = options.url; delete tab.pendingUrl; h.completeTab(tab.id); });
+      return uncommitted;
+    };
+    const result = await h.send({ type, accountId: '8503', email: 'synthetic@example.invalid', password: 'synthetic-password' });
+    assert.equal(result.ok, true);
+    assert.equal(h.tabs.size, 1);
+    assert.equal((await h.state()).pending.tabId, [...h.tabs.keys()][0]);
+    assert.equal(h.requests.length, 0);
+  });
+}
+
+for (const interruption of ['foreign-pending', 'foreign-commit']) {
+  test(`managed source tab rejects ${interruption} during its first load`, async () => {
+    const h = await harness({ local: {
+      'xingchi.accounts.v1': [{ accountId: '8504', identity: { id: '8504' }, enabled: false }],
+      [tokenKey('8504')]: 'synthetic-token-8504',
+    } });
+    await h.state();
+    const create = h.chrome.tabs.create;
+    h.chrome.tabs.create = async (options) => {
+      const created = await create(options); const tab = h.tabs.get(created.id);
+      delete tab.url; tab.pendingUrl = options.url; tab.status = 'loading';
+      const uncommitted = clone(tab);
+      void tick().then(() => {
+        tab.url = interruption === 'foreign-commit' ? 'https://example.invalid/kept' : options.url;
+        tab.pendingUrl = 'https://example.invalid/kept';
+        h.completeTab(tab.id);
+      });
+      return uncommitted;
+    };
+    const result = await h.send({ type: 'account:switch', accountId: '8504' });
+    assert.equal(result.ok, false);
+    assert.equal(h.actions.some((action) => action.startsWith('auth-')), false);
+    assert.equal(h.chrome.storage.local.data['xingchi.source-owner.v1'], undefined);
+    assert.equal(h.tabs.size, 1, 'A redirected tab is preserved rather than closed or adopted');
+  });
+}
+
+test('managed source tab never adopts a manually opened source tab for add or switch', async () => {
+  const h = await harness();
+  const manual = await h.chrome.tabs.create({ url: 'https://xingchiapi.com/usage', active: true });
+  await h.add(8204);
+  const owned = [...h.tabs.values()].find((tab) => tab.id !== manual.id);
+  owned.url = 'https://xingchiapi.com/dashboard';
+  assert.equal((await h.send({ type: 'account:switch', accountId: '8204' })).ok, true);
+  assert.equal(h.tabs.get(manual.id).url, 'https://xingchiapi.com/usage');
+  assert.equal(h.tabs.get(manual.id).store.has('auth_token'), false, 'manual tab is never targeted for credential injection');
+  assert.equal(h.tabs.get(owned.id).store.get('auth_token'), 'synthetic-token-8204');
+  assert.equal(h.tabs.size, 2);
+});
+
+for (const type of ['account:switch', 'account:add', 'account:register']) {
+  test(`managed source tab survives extension reload with an empty session for ${type}`, async () => {
+    const h = await harness(); await h.add(8401); await h.add(8402);
+    const owned = [...h.tabs.values()][0]; owned.url = 'https://xingchiapi.com/usage';
+    const restored = await harness({ local: h.chrome.storage.local.data, session: {}, tabs: [...h.tabs.values()] });
+    const result = await restored.send({ type, accountId: '8402', email: 'synthetic@example.invalid', password: 'synthetic-password' });
+    assert.equal(result.ok, true);
+    assert.equal(restored.tabs.size, 1, 'Reloading the extension must not orphan its live source tab');
+    assert.ok(restored.injected.every((call) => call.target.tabId === owned.id));
+    if (type === 'account:switch') {
+      assert.equal(restored.tabs.get(owned.id).store.get('auth_token'), 'synthetic-token-8402');
+      assert.equal(restored.tabs.get(owned.id).url, 'https://xingchiapi.com/usage');
+    } else assert.equal((await restored.state()).pending.tabId, owned.id);
+    assert.equal(restored.requests.length, 0, 'Restoring tab ownership must not call an account API');
+  });
+}
+
+test('managed source tab migrates a trusted legacy session owner before a later extension reload', async () => {
+  const local = { 'xingchi.accounts.v1': [{ accountId: '8403', identity: { id: '8403' }, enabled: false }], [tokenKey('8403')]: 'synthetic-token-8403' };
+  const legacy = { id: 41, url: 'https://xingchiapi.com/usage', status: 'complete', store: new Map() };
+  const migrated = await harness({ local, session: { 'xingchi.source-tab.v1': legacy.id }, tabs: [legacy] });
+  assert.equal((await migrated.state()).accounts.length, 1);
+  const restored = await harness({ local: migrated.chrome.storage.local.data, session: {}, tabs: [...migrated.tabs.values()] });
+  assert.equal((await restored.send({ type: 'account:switch', accountId: '8403' })).ok, true);
+  assert.equal(restored.tabs.size, 1);
+  assert.equal(restored.tabs.get(legacy.id).store.get('auth_token'), 'synthetic-token-8403');
+});
+
+for (const marker of [null, 'synthetic-wrong-marker']) {
+  test(`managed source tab rejects a reused tab ID with ${marker === null ? 'missing' : 'mismatched'} ownership proof`, async () => {
+    const h = await harness(); await h.add(8404);
+    const owned = [...h.tabs.values()][0];
+    const owner = h.chrome.storage.local.data['xingchi.source-owner.v1'];
+    assert.ok(owner && typeof owner.nonce === 'string', 'A durable record must be paired with per-tab ownership proof');
+    const manual = { ...owned, store: new Map([['keepme', 'manual-value']]), sessionStore: new Map(marker === null ? [] : [['xingchi.bot-tab.v1', marker]]) };
+    const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [manual] });
+    assert.equal((await restored.send({ type: 'account:switch', accountId: '8404' })).ok, true);
+    assert.equal(restored.tabs.size, 2, 'An unproved tab stays untouched while the bot creates its own');
+    assert.deepEqual([...restored.tabs.get(owned.id).store], [['keepme', 'manual-value']]);
+    assert.equal(restored.actions.some((action) => action.startsWith(`reload:${owned.id}`) || action.startsWith(`update:${owned.id}:`)), false);
+  });
+}
+
+test('managed source tab checks ownership inside the same injection that installs credentials', async () => {
+  const h = await harness(); await h.add(8405);
+  const tab = [...h.tabs.values()][0]; tab.url = 'https://xingchiapi.com/dashboard';
+  tab.store.set('auth_token', 'synthetic-existing-website-session');
+  const original = h.chrome.scripting.executeScript;
+  h.chrome.scripting.executeScript = async (call) => {
+    if (call.args?.includes('synthetic-token-8405')) tab.sessionStore?.clear();
+    return original(call);
+  };
+  const result = await h.send({ type: 'account:switch', accountId: '8405' });
+  assert.equal(result.ok, false, 'Losing proof between worker validation and injection must fail closed');
+  assert.equal(tab.store.get('auth_token'), 'synthetic-existing-website-session');
+});
+
+for (const type of ['account:switch', 'account:add', 'account:register']) {
+  test(`managed source tab rejects a null proof after the final ownership await for ${type}`, async () => {
+    const h = await harness(); await h.add(8408);
+    const tab = [...h.tabs.values()][0]; tab.url = 'https://xingchiapi.com/dashboard';
+    tab.store.set('auth_token', 'synthetic-existing-website-session');
+    tab.store.set('refresh_token', 'synthetic-existing-website-refresh');
+    const before = h.actions.length;
+    const original = h.chrome.scripting.executeScript;
+    let checks = 0; let retired = false;
+    h.chrome.scripting.executeScript = async (call) => {
+      const result = await original(call);
+      if (call.func.toString().includes('sessionStorage.getItem(key) === value') && !call.func.toString().includes('setItem') && ++checks === 4) {
+        // A navigation event can retire the owner after assertSourceTab resolves,
+        // but before its caller resumes and constructs the mutation arguments.
+        queueMicrotask(() => queueMicrotask(() => queueMicrotask(() => {
+          retired = true;
+          tab.sessionStore.clear();
+          tab.pendingUrl = 'https://example.invalid/manual-navigation';
+          for (const listener of [...h.chrome.tabs.onUpdated.listeners]) listener(tab.id, { status: 'loading' }, clone(tab));
+        })));
+      }
+      return result;
+    };
+    const result = await h.send({ type, accountId: '8408', email: 'synthetic@example.invalid', password: 'synthetic-password' });
+    assert.equal(retired, true, 'The event must land at the final ownership await');
+    assert.equal(result.ok, false);
+    assert.equal(h.actions.slice(before).some((action) => action.startsWith('auth-')), false, 'Null memory proof and a missing page marker must never authorize credential changes');
+    assert.equal(tab.store.get('auth_token'), 'synthetic-existing-website-session');
+    assert.equal(tab.store.get('refresh_token'), 'synthetic-existing-website-refresh');
+    assert.equal(h.registerStarts.length, 0);
+    assert.equal((await h.state()).pending, null);
+  });
+}
+
+test('managed source tab drops durable ownership on browser startup before a copied tab can be reused', async () => {
+  const h = await harness(); await h.add(8406);
+  const owned = [...h.tabs.values()][0];
+  const restored = await harness({ local: h.chrome.storage.local.data, tabs: [...h.tabs.values()] });
+  await restored.emit(restored.chrome.runtime.onStartup);
+  assert.equal((await restored.send({ type: 'account:switch', accountId: '8406' })).ok, true);
+  assert.equal(restored.tabs.size, 2, 'Browser startup must discard IDs from the previous browser session');
+  assert.equal(restored.tabs.get(owned.id).store.has('auth_token'), false);
+});
+
+test('managed source tab initial loading does not wake ticket automation while proving ownership', async () => {
+  const token = 'synthetic-token-8407';
+  const h = await harness({ deferTabLoad: true, local: {
+    'xingchi.accounts.v1': [{ accountId: '8407', identity: { id: '8407' }, enabled: true, spinEnabled: true }], [tokenKey('8407')]: token,
+  } });
+  await h.state(); h.profiles.set(token, { id: 8407 });
+  const adding = h.send({ type: 'account:add' });
+  for (let n = 0; n < 30 && h.tabs.size === 0; n++) await tick();
+  const tab = [...h.tabs.values()][0];
+  h.completeTab(tab.id);
+  assert.equal((await adding).ok, true);
+  await h.idle();
+  assert.equal(h.requests.length, 0, 'Internal tab preparation must not consume a ticket wake or run saved accounts');
+});
+
+test('managed source tab cannot revive released ownership from a late marker acknowledgement', async () => {
+  const h = await harness(); await h.state();
+  const gate = deferred(); let held = false;
+  const original = h.chrome.scripting.executeScript;
+  h.chrome.scripting.executeScript = async (call) => {
+    const result = await original(call);
+    if (call.func.toString().includes('sessionStorage.setItem(key, value)')) { held = true; await gate.promise; }
+    return result;
+  };
+  const adding = h.send({ type: 'account:add' });
+  for (let n = 0; n < 30 && !held; n++) await tick();
+  assert.equal(held, true);
+  const tab = [...h.tabs.values()][0];
+  tab.url = 'https://example.invalid/kept';
+  await h.emit(h.chrome.tabs.onUpdated, tab.id, { status: 'loading' }, clone(tab));
+  tab.url = 'https://xingchiapi.com/login';
+  await h.emit(h.chrome.tabs.onUpdated, tab.id, { status: 'loading' }, clone(tab));
+  gate.resolve();
+  assert.equal((await adding).ok, false);
+  assert.equal(h.actions.some((action) => action.startsWith('auth-')), false);
+  assert.equal(h.chrome.storage.local.data['xingchi.source-owner.v1'], undefined);
+  assert.equal((await h.state()).pending, null);
+});
+
+test('managed source tab restores ownership after worker restart and replaces a missing tab', async () => {
+  const h = await harness(); await h.add(8205);
+  const owned = [...h.tabs.values()][0];
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
+  assert.equal((await restored.send({ type: 'account:add' })).ok, true);
+  assert.equal((await restored.state()).pending.tabId, owned.id);
+  assert.equal(restored.tabs.size, 1);
+  restored.tabs.delete(owned.id);
+  await restored.emit(restored.chrome.tabs.onRemoved, owned.id);
+  assert.equal((await restored.send({ type: 'account:add' })).ok, true);
+  assert.equal(restored.tabs.size, 1);
+  assert.notEqual((await restored.state()).pending.tabId, owned.id);
+});
+
+test('managed source tab releases an off-origin tab without navigating or injecting into it', async () => {
+  const h = await harness(); await h.add(8206);
+  const old = [...h.tabs.values()][0]; old.url = 'https://example.invalid/kept';
+  const before = h.injected.length;
+  assert.equal((await h.send({ type: 'account:add' })).ok, true);
+  assert.equal(old.url, 'https://example.invalid/kept');
+  assert.ok(h.injected.slice(before).every((call) => call.target.tabId !== old.id));
+  const replacement = (await h.state()).pending.tabId;
+  assert.notEqual(replacement, old.id);
+  assert.equal((await h.send({ type: 'account:add' })).ok, true);
+  assert.equal((await h.state()).pending.tabId, replacement);
+  assert.equal(h.tabs.size, 2, 'one abandoned user tab and one current bot tab');
+});
+
+test('managed source tab reuse clears the old candidate and rejects its stale nonce', async () => {
+  const h = await harness(); await h.send({ type: 'account:add' });
+  const first = h.chrome.storage.session.data['xingchi.pending.v1'];
+  const tab = h.tabs.get(first.tabId); tab.token = 'synthetic-old-8207';
+  h.profiles.set(tab.token, { id: 8207 });
+  await h.send({ type: 'account:capture' });
+  assert.equal((await h.send({ type: 'account:add' })).ok, true);
+  const second = h.chrome.storage.session.data['xingchi.pending.v1'];
+  assert.equal(second.tabId, first.tabId);
+  assert.notEqual(second.nonce, first.nonce);
+  assert.equal(second.accountId, null);
+  assert.equal(Object.hasOwn(second, 'token'), false);
+  const before = h.requests.length;
+  await h.dispatch({ type: 'site:token-detected', token: 'synthetic-old-8207', nonce: first.nonce }, siteSender(h, tab.id));
+  assert.equal(h.requests.length, before);
+  assert.equal((await h.state()).pending.accountId, null);
+});
+
+test('managed source tab serializes switching against a preparing connection', async () => {
+  const h = await harness(); await h.add(8208);
+  const gate = deferred(); let held = false;
+  const original = h.chrome.scripting.executeScript;
+  h.chrome.scripting.executeScript = async (call) => { if (!held) { held = true; await gate.promise; } return original(call); };
+  const adding = h.send({ type: 'account:add' });
+  for (let n = 0; n < 30 && !held; n++) await tick();
+  assert.equal(held, true);
+  const switching = await h.send({ type: 'account:switch', accountId: '8208' });
+  gate.resolve(); await adding;
+  assert.equal(switching.ok, false);
+  assert.equal(switching.error.code, 'BUSY');
+  assert.equal(h.tabs.size, 1);
+});
+
+test('managed source tab registration progress must match its current nonce', async () => {
+  const h = await harness();
+  const start = { type: 'account:register', email: 'synthetic@example.invalid', password: 'synthetic-password' };
+  await h.send(start);
+  const old = h.chrome.storage.session.data['xingchi.pending.v1'];
+  await h.send(start);
+  const current = h.chrome.storage.session.data['xingchi.pending.v1'];
+  const sender = siteSender(h, current.tabId);
+  await h.dispatch({ type: 'register:progress', code: 'success', hasSession: true, nonce: old.nonce }, sender);
+  assert.equal((await h.state()).register.code, 'opened');
+  await h.dispatch({ type: 'register:progress', code: 'filled', nonce: current.nonce }, sender);
+  assert.equal((await h.state()).register.code, 'filled');
+  assert.equal(h.tabs.size, 1);
+});
+
+test('managed source tab capture waits for the replacement page to finish and rejects the retired document', async () => {
+  const h = await harness(); await h.send({ type: 'account:add' });
+  const tab = [...h.tabs.values()][0];
+  const originalScript = h.chrome.scripting.executeScript;
+  h.chrome.scripting.executeScript = async (call) => {
+    await originalScript(call);
+    return [{ result: true, documentId: tab.documentId || 'synthetic-old-document' }];
+  };
+  const originalReload = h.chrome.tabs.reload; let navigating = false; let navigations = 0;
+  h.chrome.tabs.reload = async (id) => {
+    if (++navigations === 1) return originalReload(id);
+    navigating = true;
+    // Chrome may resolve before status changes to loading; old complete is insufficient.
+  };
+  const adding = h.send({ type: 'account:add' });
+  for (let n = 0; n < 30 && !navigating; n++) await tick();
+  assert.equal(navigating, true);
+  const stored = h.chrome.storage.session.data['xingchi.pending.v1'];
+  assert.equal(stored.prepared, false);
+  assert.equal(await h.send({ type: 'site:capture-check' }, { ...siteSender(h, tab.id), documentId: 'synthetic-old-document' }), null);
+  tab.documentId = 'synthetic-new-login-document';
+  await originalReload(tab.id);
+  assert.equal((await adding).ok, true);
+  const permit = await h.send({ type: 'site:capture-check' }, { ...siteSender(h, tab.id), documentId: 'synthetic-new-dashboard-document' });
+  assert.equal(typeof permit?.nonce, 'string', 'A full login redirect may create another document');
+  assert.equal(await h.send({ type: 'site:capture-check' }, { ...siteSender(h, tab.id), documentId: 'synthetic-old-document' }), null);
+});
+
+for (const corruption of ['missing-owner', 'different-owner', 'off-origin', 'closed']) {
+  test(`managed source tab recovery rejects an orphan pending connection: ${corruption}`, async () => {
+    const h = await harness(); await h.send({ type: 'account:add' });
+    const session = clone(h.chrome.storage.session.data);
+    const tab = [...h.tabs.values()][0];
+    if (corruption === 'missing-owner') delete session['xingchi.source-tab.v1'];
+    if (corruption === 'different-owner') session['xingchi.source-tab.v1'] = tab.id + 1;
+    if (corruption === 'off-origin') tab.url = 'https://example.invalid/kept';
+    const restored = await harness({ session, tabs: corruption === 'closed' ? [] : [...h.tabs.values()] });
+    assert.equal((await restored.state()).pending, null);
+    assert.equal(await restored.send({ type: 'site:capture-check' }, siteSender(restored, tab.id)), null);
+    assert.equal(restored.chrome.storage.session.data['xingchi.pending.v1'], undefined);
+  });
+}
+
+for (const interrupt of ['close', 'expire']) {
+  test(`managed source tab registration cannot deliver credentials after ${interrupt} during navigation`, async () => {
+    const h = await harness(); await h.send({ type: 'account:add' });
+    const tab = [...h.tabs.values()][0];
+    const originalUpdate = h.chrome.tabs.update; let waiting = false; let navigations = 0;
+    h.chrome.tabs.update = async (id, options) => {
+      if (options.url && ++navigations > 1) { waiting = true; return clone(tab); }
+      return originalUpdate(id, options);
+    };
+    const registering = h.send({ type: 'account:register', email: 'synthetic@example.invalid', password: 'synthetic-password' });
+    for (let n = 0; n < 30 && !waiting; n++) await tick();
+    assert.equal(waiting, true);
+    if (interrupt === 'close') {
+      h.tabs.delete(tab.id);
+      for (const listener of [...h.chrome.tabs.onRemoved.listeners]) listener(tab.id);
+    } else {
+      h.advance(11 * 60000);
+      await h.emit(h.chrome.alarms.onAlarm, { name: 'xingchi.capture' });
+      await originalUpdate(tab.id, { url: 'https://xingchiapi.com/register' });
+    }
+    assert.equal((await registering).ok, false);
+    assert.equal(h.registerStarts.length, 0);
+    assert.equal((await h.state()).pending, null);
+  });
+}
+
+test('managed source tab switching retires a pending registration and keeps its tab', async () => {
+  const h = await harness(); await h.add(8209);
+  await h.send({ type: 'account:register', email: 'synthetic@example.invalid', password: 'synthetic-password' });
+  const pending = h.chrome.storage.session.data['xingchi.pending.v1'];
+  const tab = h.tabs.get(pending.tabId);
+  const before = h.injected.length;
+  assert.equal((await h.send({ type: 'account:switch', accountId: '8209' })).ok, true);
+  assert.equal((await h.state()).pending, null);
+  assert.equal((await h.state()).register, null);
+  assert.equal(h.tabs.size, 1);
+  assert.equal(tab.store.get('auth_token'), 'synthetic-token-8209');
+  await h.dispatch({ type: 'register:progress', code: 'success', hasSession: true, nonce: pending.nonce }, siteSender(h, tab.id));
+  assert.equal((await h.state()).register, null);
+  assert.ok(h.injected.slice(before).every((call) => call.target.tabId === tab.id));
+});
+
+for (const type of ['account:add', 'account:register', 'account:switch']) {
+  test(`managed source tab destroys the old registration document before mutating its session for ${type}`, async () => {
+    const h = await harness(); await h.add(8210);
+    await h.send({ type: 'account:register', email: 'synthetic@example.invalid', password: 'synthetic-password' });
+    const before = h.actions.length;
+    const result = await h.send({ type, accountId: '8210', email: 'synthetic@example.invalid', password: 'synthetic-password' });
+    assert.equal(result.ok, true);
+    const operations = h.actions.slice(before).filter((action) => action.startsWith('auth-') || action.startsWith('reload:') || action.includes(':https://xingchiapi.com/login'));
+    assert.ok(operations[0]?.startsWith('reload:') || operations[0]?.includes(':https://xingchiapi.com/login'), 'Navigation must retire the helper before session cleanup or credential installation');
+    assert.ok(operations.some((action) => action.startsWith('auth-')), 'The requested operation must actually update the website session');
+  });
+}
+
+test('managed source tab repeated relogins keep the same clean login tab', async () => {
+  const h = await harness(); await h.add(8211);
+  h.profiles.delete('synthetic-token-8211');
+  await h.send({ type: 'account:refresh', accountId: '8211' });
+  const tab = [...h.tabs.values()][0];
+  const manual = await h.chrome.tabs.create({ url: 'https://xingchiapi.com/usage' });
+  for (let n = 0; n < 3; n++) {
+    assert.equal((await h.send({ type: 'account:relogin', accountId: '8211' })).ok, true);
+    assert.equal((await h.state()).pending.tabId, tab.id);
+  }
+  assert.equal(h.tabs.size, 2);
+  assert.equal(h.tabs.get(manual.id).url, 'https://xingchiapi.com/usage');
+  assert.equal(h.tabs.get(manual.id).store.size, 0);
+});
+
+for (const acknowledgement of [undefined, null, { ok: false }, { ok: 'true' }]) {
+  test(`managed source tab registration rejects a missing positive helper acknowledgement: ${JSON.stringify(acknowledgement)}`, async () => {
+    const h = await harness();
+    h.chrome.tabs.sendMessage = async () => acknowledgement;
+    assert.equal((await h.send({ type: 'account:register', email: 'synthetic@example.invalid', password: 'synthetic-password' })).ok, true);
+    const state = await h.state();
+    assert.equal(state.register.code, 'error');
+    assert.equal(state.pending, null, 'A helper that rejected the intent must not leave capture permission open');
+    assert.equal(h.tabs.size, 1);
+  });
 }
 
 test('account capture verifies identity and confines credentials to the extension token store', async () => {
@@ -315,24 +782,21 @@ test('missing session storage protection prevents account setup', async () => {
 
 test('adding an account logs out the previous session after the login tab loads, then reloads', async () => {
   const h = await harness();
+  const create = h.chrome.tabs.create;
+  h.chrome.tabs.create = async (options) => {
+    const created = await create(options);
+    h.tabs.get(created.id).store = new Map([['auth_token', 'synthetic-old-session'], ['keepme', 'value']]);
+    return created;
+  };
   const result = await h.send({ type: 'account:add' });
   assert.equal(result.ok, true);
   const tab = [...h.tabs.values()].at(-1);
   assert.equal(tab.url, 'https://xingchiapi.com/login');
-  // Inject + reload happen in order, both on the new tab.
-  assert.deepEqual(h.actions, [`inject:${tab.id}`, `reload:${tab.id}`]);
-  assert.equal(h.injected.length, 1);
-  // The injected snippet only drops the auth token, leaving other storage intact.
-  const store = new Map([['auth_token', 'old-session-token'], ['keepme', 'value']]);
-  const sandbox = { localStorage: {
-    getItem: (k) => (store.has(k) ? store.get(k) : null),
-    setItem: (k, v) => store.set(k, v),
-    removeItem: (k) => store.delete(k),
-  } };
-  const run = new Function('localStorage', `return (${h.injected[0].func.toString()});`);
-  run(sandbox.localStorage)();
-  assert.equal(store.has('auth_token'), false, 'Injected code must remove the old auth token');
-  assert.equal(store.get('keepme'), 'value', 'Injected code must not touch other keys');
+  assert.equal(tab.store.has('auth_token'), false);
+  assert.equal(tab.store.get('keepme'), 'value', 'Cleanup must retain unrelated local storage');
+  const operations = h.actions.filter((action) => action.startsWith('auth-') || action.startsWith('reload:'));
+  assert.deepEqual(operations, [`auth-clear:${tab.id}`, `auth-clear:${tab.id}`, `reload:${tab.id}`]);
+  assert.ok(h.injected.every((call) => call.target.tabId === tab.id));
 });
 
 test('adding an account waits for the login tab to load before injecting and reloading', async () => {
@@ -348,8 +812,9 @@ test('adding an account waits for the login tab to load before injecting and rel
   h.completeTab(tab.id);
   const result = await pending;
   assert.equal(result.ok, true);
-  // Chỉ sau khi trang complete mới inject rồi reload.
-  assert.deepEqual(h.actions, [`inject:${tab.id}`, `reload:${tab.id}`]);
+  // Read-only marker checks may run too; the auth cleanup must still precede reload.
+  const operations = h.actions.filter((action) => action.startsWith('auth-') || action.startsWith('reload:'));
+  assert.deepEqual(operations, [`auth-clear:${tab.id}`, `auth-clear:${tab.id}`, `reload:${tab.id}`]);
 });
 
 test('confirmation stores a display label separately from the verified id and duplicate ids reconnect in place', async () => {
@@ -376,7 +841,7 @@ test('labels are limited to 80 characters and restored independently of the veri
   assert.equal(saved.label, 'N'.repeat(80));
   assert.equal(saved.accountId, '103');
   assert.equal(saved.identity.id, '103');
-  const resumed = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const resumed = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   const state = await resumed.state();
   assert.equal(state.accounts[0].label, 'N'.repeat(80));
   assert.equal(state.accounts[0].accountId, '103');
@@ -649,7 +1114,7 @@ test('all filtered dashboard sections survive worker recovery without another ne
   const account = await h.add(902);
   await h.send({ type: 'account:refresh', accountId: account.id });
   const before = (await h.state()).accounts[0].dashboard;
-  const resumed = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const resumed = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   const after = (await resumed.state()).accounts[0].dashboard;
   for (const section of ['profile', 'usage', 'dedicatedBalance', 'dedicated', 'checkin', 'welfare', 'lottery', 'blindBox', 'errors']) {
     assert.deepEqual(after[section], before[section], `Restore ${section} without losing filtered data`);
@@ -786,7 +1251,7 @@ test('service worker restart restores sanitized dashboard data but never reruns 
   const h = await harness();
   await h.add(1210); await h.enable('1210');
   await h.send({ type: 'account:refresh', accountId: '1210' });
-  const restarted = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const restarted = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   const state = await restarted.state();
   assert.equal(state.accounts[0].status, 'ready');
   assert.equal(state.accounts[0].dashboard.profile.balance, 10);
@@ -2236,7 +2701,7 @@ test('automation options validate input, persist by account and default spins to
     assert.equal((await h.send({ type: 'account:automation', accountId: '1303', ...fields })).ok, false);
   }
   assert.equal((await h.send({ type: 'account:automation', accountId: '1303', spinEnabled: true, resetTimezone: 'UTC' })).ok, true);
-  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   const account = (await restored.state()).accounts[0];
   assert.equal(account.spinEnabled, true); assert.equal(account.resetTimezone, 'UTC');
 });
@@ -2307,7 +2772,7 @@ test('uncertain draws persist an intent across worker recovery and require proof
   await h.send({ type: 'automation:wake' }); let state = await h.idle();
   assert.equal(h.requests.filter((r) => r.path === '/lottery/draw').length, 1);
   assert.equal(state.accounts[0].spinPending, true);
-  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   restored.profiles.set('synthetic-token-1310', { id: 1310 });
   await restored.send({ type: 'automation:wake' }); state = await restored.idle();
   assert.equal(restored.requests.filter((r) => r.method === 'POST').length, 0);
@@ -2368,7 +2833,7 @@ test('worker recovery sanitizes token-like resetAt from persisted spin intents',
   const local = clone(h.chrome.storage.local.data);
   const entry = local['xingchi.accounts.v1'].find((account) => account.accountId === '1435');
   entry.spinPending = { tickets: 1, draws: 0, used: 0, resetAt: 'synthetic-token-restored-reset', at: Date.parse('2026-11-27T09:00:00Z') };
-  const restored = await harness({ local, session: h.chrome.storage.session.data });
+  const restored = await harness({ local, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   assert.equal((await restored.send({ type: 'account:automation', accountId: '1435', spinEnabled: true })).ok, true);
   assert.ok(!JSON.stringify(restored.chrome.storage.local.data).includes('synthetic-token-restored-reset'));
   assert.equal((await restored.state()).accounts[0].spinPending, true);
@@ -2488,7 +2953,7 @@ for (const trigger of ['read', 'confirm', 'alarm', 'restart']) {
     await h.send({ type: 'account:capture' });
     h.advance(11 * 60 * 1000);
     let active = h;
-    if (trigger === 'restart') active = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, initialTime: '2026-11-27T09:11:00Z' });
+    if (trigger === 'restart') active = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()], initialTime: '2026-11-27T09:11:00Z' });
     if (trigger === 'confirm') {
       const result = await h.send({ type: 'account:confirm', accountId: '7006' });
       assert.equal(result.error.code, 'CAPTURE_EXPIRED');
@@ -2551,9 +3016,9 @@ test('registration progress is accepted only from the active registration tab', 
   const h = await harness();
   await h.send({ type: 'account:register', email: 'synthetic@example.invalid', password: 'test-password' });
   const tab = [...h.tabs.values()].at(-1);
-  await h.dispatch({ type: 'register:progress', code: 'success', hasSession: true }, siteSender(h, tab.id + 1));
+  await h.dispatch({ type: 'register:progress', nonce: h.chrome.storage.session.data['xingchi.pending.v1'].nonce, code: 'success', hasSession: true }, siteSender(h, tab.id + 1));
   assert.equal((await h.state()).register.code, 'opened');
-  await h.dispatch({ type: 'register:progress', code: 'filled' }, siteSender(h, tab.id));
+  await h.dispatch({ type: 'register:progress', nonce: h.chrome.storage.session.data['xingchi.pending.v1'].nonce, code: 'filled' }, siteSender(h, tab.id));
   assert.equal((await h.state()).register.code, 'filled');
 });
 
@@ -2563,7 +3028,7 @@ test('relogin intent survives worker recovery and reconnects only its selected a
   await h.send({ type: 'account:refresh', accountId: '7011' });
   await h.send({ type: 'account:relogin', accountId: '7011' });
   const login = [...h.tabs.values()].at(-1);
-  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   restored.profiles.set('synthetic-recovered-7011', { id: 7011 });
   await reportSiteToken(restored, login, 'synthetic-recovered-7011', 'synthetic-refresh-7011');
   const state = await restored.state();
@@ -2632,7 +3097,7 @@ test('worker recovery never grants website access before login cleanup completed
   for (let n = 0; n < 30 && !h.chrome.storage.session.data['xingchi.pending.v1']; n++) await tick();
   const tab = [...h.tabs.values()].at(-1);
   assert.equal(h.injected.length, 0);
-  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   const permit = await restored.send({ type: 'site:capture-check' }, siteSender(restored, tab.id));
   h.completeTab(tab.id); await adding;
   assert.equal(permit, null);
@@ -2824,7 +3289,7 @@ test('unresolved checkin cannot be automatically posted again before reset after
   await h.add(1422); await h.enable('1422');
   await h.send({ type: 'automation:wake' }); await h.idle();
   assert.equal(h.requests.filter((r) => r.method === 'POST').length, 1);
-  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   restored.profiles.set('synthetic-token-1422', { id: 1422 });
   await restored.send({ type: 'automation:wake' }); await restored.idle();
   assert.equal(restored.requests.filter((r) => r.method === 'POST').length, 0);
@@ -3037,7 +3502,7 @@ test('desktop alerts require actual optional permission, persist opt-in and dedu
   assert.doesNotMatch(JSON.stringify(h.notices), /synthetic-token|Synthetic|@example/);
   await h.send({ type: 'account:refresh', accountId: '2021' });
   assert.equal(h.notices.length, 1);
-  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data,
+  const restored = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()],
     notificationsGranted: true, initialTime: '2026-11-27T10:00:00Z' });
   assert.equal((await restored.state()).alertSettings.desktop, true);
   assert.equal(restored.notices.length, 0, 'The same unresolved alert is not sent again after worker restart');
@@ -3194,9 +3659,9 @@ test('register progress from the helper updates the popup snapshot without a res
   await h.send({ type: 'account:register', email: 'newbie@example.invalid', password: 'longenough1' });
   assert.equal((await h.state()).register.code, 'opened');
   const tab = [...h.tabs.values()].at(-1);
-  await h.dispatch({ type: 'register:progress', code: 'filled' }, siteSender(h, tab.id));
+  await h.dispatch({ type: 'register:progress', nonce: h.chrome.storage.session.data['xingchi.pending.v1'].nonce, code: 'filled' }, siteSender(h, tab.id));
   assert.equal((await h.state()).register.code, 'filled');
-  await h.dispatch({ type: 'register:progress', code: 'success', hasSession: true }, siteSender(h, tab.id));
+  await h.dispatch({ type: 'register:progress', nonce: h.chrome.storage.session.data['xingchi.pending.v1'].nonce, code: 'success', hasSession: true }, siteSender(h, tab.id));
   const state = await h.state();
   assert.equal(state.register.code, 'success');
   assert.equal(state.register.hasSession, true);
@@ -3405,10 +3870,10 @@ test('re-login with no usable source tab opens a clean login tab for the account
   const result = await h.send({ type: 'account:relogin', accountId: '202' });
   await h.idle();
   assert.equal(result.ok, true, 'Relogin request succeeded');
-  const opened = [...h.tabs.values()].filter((tab) => !beforeIds.has(tab.id));
-  assert.equal(opened.length, 1, 'Opens exactly one new tab');
-  assert.equal(opened[0].url, 'https://xingchiapi.com/login', 'The new tab is a clean login page');
-  assert.equal(opened[0].store.has('auth_token'), false, 'The login tab starts without a stale session');
+  assert.deepEqual(new Set(h.tabs.keys()), beforeIds, 'Reuses the bot-owned tab');
+  const login = h.tabs.get((await h.state()).pending.tabId);
+  assert.equal(login.url, 'https://xingchiapi.com/login', 'The reused tab is a clean login page');
+  assert.equal(login.store.has('auth_token'), false, 'The login tab starts without a stale session');
   const state = await h.state();
   assert.equal(state.accounts[0].status, 'expired', 'Account still needs a login until the user signs in');
 });
@@ -3461,7 +3926,7 @@ test('re-login never logs in for the user: it waits, then reconnects after the u
 
   // The extension only opens a clean /login tab; it does NOT sign in or touch credentials.
   const loginTabs = [...h.tabs.values()].filter((t) => t.url === 'https://xingchiapi.com/login');
-  assert.equal(loginTabs.length, loginTabsBefore + 1, 'Opens exactly one /login tab for the user');
+  assert.equal(loginTabs.length, loginTabsBefore, 'Reuses the /login tab for the user');
   const loginTab = loginTabs.reduce((a, b) => (b.id > a.id ? b : a));
   assert.equal(loginTab.store.has('auth_token'), false, 'Login tab starts with no session — nothing was signed in or injected');
   assert.equal((await h.state()).accounts[0].status, 'expired', 'Still waiting for the user (the extension did not log in)');
@@ -3498,7 +3963,7 @@ test('re-login skips a stale source tab and falls back to opening /login instead
   await h.idle();
   assert.equal(result.ok, true, 'Re-login does not fail because of a stale source tab');
   const loginTabs = [...h.tabs.values()].filter((t) => t.url === 'https://xingchiapi.com/login');
-  assert.equal(loginTabs.length, loginTabsBefore + 1, 'Falls back to opening /login after skipping the stale tab');
+  assert.equal(loginTabs.length, loginTabsBefore, 'Reuses /login after skipping the stale tab');
   assert.equal((await h.state()).accounts[0].status, 'expired', 'Still waiting for the user after opening /login');
 });
 
@@ -3517,7 +3982,7 @@ test('account:switch installs the clicked account access and refresh together', 
   const h = await harness();
   await h.add(1206, 'synthetic-token-1206', undefined, true, 'synthetic-refresh-1206');
   await h.add(1207, 'synthetic-token-1207', undefined, true, 'synthetic-refresh-1207');
-  const active = [...h.tabs.values()].find((t) => t.active) || [...h.tabs.keys()].at(-1);
+  const active = [...h.tabs.values()].find((t) => t.active) || [...h.tabs.values()].at(-1);
   await h.chrome.scripting.executeScript({ target: { tabId: active.id }, func: (v) => { try { localStorage.setItem('refresh_token', v); } catch {} }, args: ['stale-refresh-other-account'] });
   const result = await h.send({ type: 'account:switch', accountId: '1207' });
   assert.equal(result.ok, true);
@@ -3679,7 +4144,7 @@ test('API key view version survives balance publications and changes across work
   const version = await keyVersion(h, account.id);
   await h.emit(h.chrome.webRequest.onCompleted, balanceSiteEvent());
   assert.equal(await keyVersion(h, account.id), version);
-  const recovered = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data });
+  const recovered = await harness({ local: h.chrome.storage.local.data, session: h.chrome.storage.session.data, tabs: [...h.tabs.values()] });
   assert.notEqual(await keyVersion(recovered, account.id), version);
   assert.equal(recovered.requests.length, 0);
 });

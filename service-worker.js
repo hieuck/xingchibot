@@ -8,6 +8,9 @@ importScripts('insights.js');
   const METADATA_KEY = 'xingchi.accounts.v1';
   const RUNTIME_KEY = 'xingchi.runtime.v1';
   const PENDING_KEY = 'xingchi.pending.v1';
+  const SOURCE_TAB_KEY = 'xingchi.source-tab.v1';
+  const SOURCE_OWNER_KEY = 'xingchi.source-owner.v1';
+  const SOURCE_MARKER_KEY = 'xingchi.bot-tab.v1';
   const INSIGHTS_KEY = 'xingchi.insights.v1';
   const insightsAPI = globalThis.XingchiInsights;
   const TOKEN_PREFIX = 'xingchi.token.';
@@ -91,6 +94,11 @@ importScripts('insights.js');
   // Tabs the extension opened for /login (add / re-login). The login helper only
   // auto-submits on these, never on a normal visit to the login page.
   const extensionLoginTabs = new Set();
+  let sourceTabId = null;
+  let sourceTabNonce = null;
+  let sourceTabClaimId = null;
+  let browserStarting = false;
+  let sourceStartup = Promise.resolve();
   let pending = null;
   let registerProgress = null;
   let captureBusy = false;
@@ -560,14 +568,29 @@ importScripts('insights.js');
       && savedInsights.lastNoticeAt >= 0 ? savedInsights.lastNoticeAt : 0;
     await saveInsights(true);
     await syncAlerts();
+    const savedOwner = local[SOURCE_OWNER_KEY];
+    if (!browserStarting && Number.isInteger(savedOwner?.tabId) && savedOwner.tabId >= 0
+      && typeof savedOwner.nonce === 'string' && /^[0-9a-f-]{36}$/.test(savedOwner.nonce)) {
+      sourceTabId = savedOwner.tabId;
+      sourceTabNonce = savedOwner.nonce;
+      try { await assertSourceTab(sourceTabId); } catch { await forgetSourceTab(sourceTabId); }
+    } else if (!browserStarting && !Object.hasOwn(local, SOURCE_OWNER_KEY)
+      && Number.isInteger(session[SOURCE_TAB_KEY]) && session[SOURCE_TAB_KEY] >= 0) {
+      // The old session record is still trusted; it cannot be recovered after a reload.
+      try { await claimSourceTab(session[SOURCE_TAB_KEY]); } catch { await forgetSourceTab(sourceTabId); }
+    } else await store(async () => {
+      await chrome.storage.session.remove(SOURCE_TAB_KEY);
+      await chrome.storage.local.remove(SOURCE_OWNER_KEY);
+    });
     const candidate = session[PENDING_KEY];
-    if (candidate?.prepared === true && Number.isInteger(candidate.tabId) && candidate.tabId >= 0
+    if (!browserStarting && candidate?.prepared === true && Number.isInteger(candidate.tabId) && candidate.tabId >= 0 && candidate.tabId === sourceTabId
       && typeof candidate.nonce === 'string' && candidate.nonce.length > 0 && candidate.nonce.length <= 160
       && Number.isFinite(candidate.expiresAt) && candidate.expiresAt > Date.now() && candidate.expiresAt <= Date.now() + CAPTURE_TTL) {
       pending = {
         tabId: candidate.tabId, nonce: text(candidate.nonce), expiresAt: candidate.expiresAt,
         accountId: idOf(candidate.accountId), identity: candidate.identity ? identityOf(candidate.identity, candidate.token) : null,
         mode: candidate.mode, targetAccountId: idOf(candidate.targetAccountId), prepared: true,
+        retiredDocumentId: typeof candidate.retiredDocumentId === 'string' ? candidate.retiredDocumentId : null,
       };
       await chrome.alarms.create(CAPTURE_ALARM_NAME, { when: pending.expiresAt });
     } else {
@@ -709,6 +732,12 @@ importScripts('insights.js');
     try { return new URL(tab.url).origin === SITE_ORIGIN; } catch { return false; }
   }
 
+  // A newly opened tab can expose only pendingUrl before its first commit.
+  function initialSourceLoad(tab) {
+    return tab?.status === 'loading' && (!tab.url || tab.url === 'about:blank')
+      && loginTab({ url: tab.pendingUrl });
+  }
+
   // True for the auth endpoints (login/register), which must be left before switching.
   function isAuthPageUrl(url) {
     try {
@@ -717,50 +746,167 @@ importScripts('insights.js');
     } catch { return false; }
   }
 
-  // Switch the open source page to an account by installing that account's full session
-  // (localStorage.auth_token and the matching refresh_token) and reloading it, so the site
-  // never pairs the new access token with another account's refresh token. If the user is
-  // on a real page (e.g. /usage) that same route is kept and reloaded as the new account;
-  // only /login and /register bounce to /dashboard.
+  // A durable ID is only a hint; the exact tab must also retain its own marker.
+  async function forgetSourceTab(tabId) {
+    if (sourceTabId !== tabId) return;
+    sourceTabId = null;
+    sourceTabNonce = null;
+    if (sourceTabClaimId === tabId) sourceTabClaimId = null;
+    extensionLoginTabs.delete(tabId);
+    await store(async () => {
+      await chrome.storage.session.remove(SOURCE_TAB_KEY);
+      await chrome.storage.local.remove(SOURCE_OWNER_KEY);
+    });
+  }
+
+  async function claimSourceTab(tabId) {
+    const tab = await chrome.tabs.get(tabId);
+    if ((!loginTab(tab) && !initialSourceLoad(tab)) || tab.pendingUrl && !loginTab({ url: tab.pendingUrl })) fail('WRONG_TAB');
+    const nonce = crypto.randomUUID();
+    sourceTabId = tabId;
+    sourceTabNonce = nonce;
+    sourceTabClaimId = tabId;
+    try {
+      if (!await waitForTabComplete(tabId)) fail('CAPTURE_FAILED');
+      const loaded = await chrome.tabs.get(tabId);
+      if (sourceTabId !== tabId || sourceTabNonce !== nonce || !loginTab(loaded)
+        || loaded.pendingUrl && !loginTab({ url: loaded.pendingUrl })) fail('WRONG_TAB');
+      const marked = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (key, value) => {
+          if (location.origin !== 'https://xingchiapi.com') return false;
+          sessionStorage.setItem(key, value);
+          return sessionStorage.getItem(key) === value;
+        },
+        args: [SOURCE_MARKER_KEY, nonce],
+      });
+      if (marked?.[0]?.result !== true) fail('CAPTURE_FAILED');
+      if (sourceTabId !== tabId || sourceTabNonce !== nonce) fail('WRONG_TAB');
+      await assertSourceTab(tabId);
+      await store(async () => {
+        if (sourceTabId !== tabId || sourceTabNonce !== nonce) fail('WRONG_TAB');
+        await chrome.storage.local.set({ [SOURCE_OWNER_KEY]: { tabId, nonce } });
+        await chrome.storage.session.set({ [SOURCE_TAB_KEY]: tabId });
+      });
+      return loaded;
+    } finally {
+      if (sourceTabClaimId === tabId) sourceTabClaimId = null;
+    }
+  }
+
+  async function sourceTab(url) {
+    if (sourceTabId !== null) {
+      const id = sourceTabId;
+      let tab;
+      try { tab = await assertSourceTab(id); } catch { /* The old tab is no longer owned. */ }
+      if (tab) {
+        await chrome.tabs.update(id, { active: true });
+        const destination = isAuthPageUrl(url) ? url : tab.url;
+        return await navigateSourceTab(id, destination === tab.url ? null : destination);
+      }
+      await forgetSourceTab(id);
+    }
+    const tab = await chrome.tabs.create({ url, active: true });
+    return claimSourceTab(tab.id);
+  }
+
+  async function assertSourceTab(tabId) {
+    let tab;
+    try { tab = await chrome.tabs.get(tabId); } catch { /* A closed tab has no ownership. */ }
+    const nonce = sourceTabNonce;
+    let matches = false;
+    if (sourceTabId === tabId && nonce && loginTab(tab) && (!tab.pendingUrl || loginTab({ url: tab.pendingUrl }))) {
+      try {
+        const result = await chrome.scripting.executeScript({
+          target: { tabId },
+          func: (key, value) => location.origin === 'https://xingchiapi.com' && sessionStorage.getItem(key) === value,
+          args: [SOURCE_MARKER_KEY, nonce],
+        });
+        matches = result?.[0]?.result === true;
+      } catch { /* A discarded or unavailable document cannot prove ownership. */ }
+    }
+    if (!matches || sourceTabId !== tabId || sourceTabNonce !== nonce) {
+      await forgetSourceTab(tabId);
+      fail('WRONG_TAB');
+    }
+    return tab;
+  }
+
+  async function resetConnection() {
+    extensionLoginTabs.clear();
+    registerProgress = null;
+    await clearPending();
+  }
+
+  // Install listeners before navigation: tabs.update/reload resolves before the
+  // replacement document finishes loading. Never prepare capture on the old one.
+  async function navigateSourceTab(tabId, url = null) {
+    await assertSourceTab(tabId);
+    let finish;
+    let started = false;
+    const completion = new Promise((resolve) => { finish = resolve; });
+    const listener = (id, changeInfo, tab) => {
+      if (id !== tabId) return;
+      if (!loginTab(tab) || tab.pendingUrl && !loginTab({ url: tab.pendingUrl })) { finish(false); return; }
+      if (changeInfo.status === 'loading') started = true;
+      if (started && changeInfo.status === 'complete') finish(true);
+    };
+    const removed = (id) => { if (id === tabId) finish(false); };
+    chrome.tabs.onUpdated.addListener(listener);
+    chrome.tabs.onRemoved.addListener(removed);
+    const timer = setTimeout(() => finish(false), 20000);
+    try {
+      if (url) await chrome.tabs.update(tabId, { url });
+      else await chrome.tabs.reload(tabId);
+      if (!await completion) fail('CAPTURE_FAILED');
+      return await assertSourceTab(tabId);
+    } finally {
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      chrome.tabs.onRemoved.removeListener(removed);
+    }
+  }
+
+  // Switch only the managed source tab; keep its non-auth route and install the
+  // matching access/refresh pair. Manual source tabs are never injection targets.
   async function switchSourceAccount(accountId) {
+    if (captureBusy || confirmationBusy) fail('BUSY');
     const account = accounts.get(accountId);
     if (!account) fail('UNKNOWN_ACCOUNT');
     if (account.status !== 'ready') fail('LOGIN_EXPIRED');
-    const token = await readToken(accountId);
-    if (!validToken(token)) fail('NO_TOKEN');
-    const refreshToken = await readRefreshToken(accountId);
-    const tabs = await chrome.tabs.query({ url: `${SITE_ORIGIN}/*` });
-    const target = tabs.find((tab) => tab.active)
-      || tabs.find((tab) => !isAuthPageUrl(tab.url))
-      || tabs[0];
-    let tabId;
-    let windowId;
-    if (target) {
-      tabId = target.id;
-      windowId = target.windowId;
-      await chrome.tabs.update(tabId, { active: true }).catch(() => {});
-    } else {
-      const created = await chrome.tabs.create({ url: SITE_ORIGIN + '/dashboard', active: true });
-      tabId = created.id;
-      windowId = created.windowId;
-    }
-    await waitForTabComplete(tabId);
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      func: (value, refresh) => {
-        try {
+    captureBusy = true;
+    const revision = account.revision;
+    const assertAccount = () => {
+      if (accounts.get(accountId) !== account || account.revision !== revision || account.status !== 'ready') fail('CANCELLED');
+    };
+    try {
+      await resetConnection();
+      const token = await readToken(accountId);
+      const refreshToken = await readRefreshToken(accountId);
+      assertAccount();
+      if (!validToken(token)) fail('NO_TOKEN');
+      const target = await sourceTab(SITE_ORIGIN + '/dashboard');
+      if (!await waitForTabComplete(target.id)) fail('CAPTURE_FAILED');
+      await assertSourceTab(target.id);
+      assertAccount();
+      const installed = await chrome.scripting.executeScript({
+        target: { tabId: target.id },
+        func: (value, refresh, key, nonce) => {
+          if (typeof nonce !== 'string' || !nonce || location.origin !== 'https://xingchiapi.com' || sessionStorage.getItem(key) !== nonce) return false;
           localStorage.setItem('auth_token', value);
           if (refresh) localStorage.setItem('refresh_token', refresh);
           else localStorage.removeItem('refresh_token');
-        } catch {}
-      },
-      args: [token, refreshToken],
-    });
-    const url = (await chrome.tabs.get(tabId)).url || '';
-    if (isAuthPageUrl(url)) await chrome.tabs.update(tabId, { url: SITE_ORIGIN + '/dashboard' });
-    else await chrome.tabs.reload(tabId);
-    try { if (windowId != null && chrome.windows?.update) await chrome.windows.update(windowId, { focused: true }); } catch {}
-    await publish();
+          return true;
+        },
+        args: [token, refreshToken, SOURCE_MARKER_KEY, sourceTabNonce],
+      });
+      if (installed?.[0]?.result !== true) fail('WRONG_TAB');
+      const tab = await assertSourceTab(target.id);
+      assertAccount();
+      await navigateSourceTab(tab.id, isAuthPageUrl(tab.url) ? SITE_ORIGIN + '/dashboard' : null);
+      try { if (tab.windowId != null && chrome.windows?.update) await chrome.windows.update(tab.windowId, { focused: true }); } catch {}
+      await publish();
+    } finally { captureBusy = false; }
   }
 
   async function clearPending(candidate = pending, error = null) {
@@ -798,17 +944,27 @@ importScripts('insights.js');
       await chrome.storage.session.set({ [PENDING_KEY]: candidate });
       await chrome.alarms.create(CAPTURE_ALARM_NAME, { when: candidate.expiresAt });
     });
+    return candidate;
   }
 
-  async function finishPreparing() {
-    const candidate = await currentPending();
+  async function finishPreparing(candidate) {
+    await assertPending(candidate);
+    await assertSourceTab(candidate.tabId);
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: candidate.tabId }, func: () => location.origin === 'https://xingchiapi.com',
+    });
+    await assertPending(candidate);
+    if (Array.isArray(results) && results[0]?.result !== true) fail('WRONG_TAB');
+    if (typeof results?.[0]?.documentId === 'string') candidate.deliveryDocumentId = results[0].documentId;
     candidate.prepared = true;
     await store(() => chrome.storage.session.set({ [PENDING_KEY]: candidate }));
+    await assertPending(candidate);
   }
 
   function connectionSender(sender) {
     return pending?.prepared === true && sender?.id === chrome.runtime.id && sender.frameId === 0
-      && Number.isInteger(sender.tab?.id) && sender.tab.id === pending?.tabId && loginTab(sender);
+      && Number.isInteger(sender.tab?.id) && sender.tab.id === pending?.tabId && loginTab(sender)
+      && (!pending.retiredDocumentId || sender.documentId !== pending.retiredDocumentId);
   }
 
   async function waitForTabComplete(tabId, timeoutMs = 20000) {
@@ -831,21 +987,47 @@ importScripts('insights.js');
     });
   }
 
+  async function prepareLogin(mode = 'add', accountId = null) {
+    await resetConnection();
+    const tab = await sourceTab(SITE_ORIGIN + '/login');
+    const candidate = await beginPending(tab.id, mode, accountId);
+    try {
+      if (!await waitForTabComplete(tab.id)) fail('CAPTURE_FAILED');
+      await assertPending(candidate);
+      await assertSourceTab(tab.id);
+      const cleaned = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: (key, nonce) => {
+          if (typeof nonce !== 'string' || !nonce || location.origin !== 'https://xingchiapi.com' || sessionStorage.getItem(key) !== nonce) return false;
+          localStorage.removeItem('auth_token');
+          localStorage.removeItem('refresh_token');
+          sessionStorage.clear();
+          sessionStorage.setItem(key, nonce);
+          return true;
+        },
+        args: [SOURCE_MARKER_KEY, sourceTabNonce],
+      });
+      if (cleaned?.[0]?.result !== true) fail('WRONG_TAB');
+      if (typeof cleaned?.[0]?.documentId === 'string') candidate.retiredDocumentId = cleaned[0].documentId;
+      await assertPending(candidate);
+      const current = await assertSourceTab(tab.id);
+      extensionLoginTabs.add(tab.id);
+      await navigateSourceTab(tab.id, new URL(current.url).pathname === '/login' ? null : SITE_ORIGIN + '/login');
+      await finishPreparing(candidate);
+      return tab;
+    } catch (error) {
+      extensionLoginTabs.delete(tab.id);
+      await clearPending(candidate);
+      if (error instanceof WorkerError) throw error;
+      fail('CAPTURE_FAILED');
+    }
+  }
+
   async function addAccount() {
     if (captureBusy || confirmationBusy) fail('BUSY');
     captureBusy = true;
     try {
-      const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
-      extensionLoginTabs.add(tab.id);
-      await beginPending(tab.id);
-      // Chờ trang đăng nhập load xong, xoá token phiên cũ, rồi reload để SPA
-      // tải lại trạng thái không phiên và hiện form đăng nhập cho tài khoản mới.
-      await waitForTabComplete(tab.id);
-      try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } });
-        await chrome.tabs.reload(tab.id);
-        await finishPreparing();
-      } catch { await clearPending(); fail('CAPTURE_FAILED'); }
+      await prepareLogin();
       await publish();
     } finally { captureBusy = false; }
   }
@@ -856,54 +1038,64 @@ importScripts('insights.js');
     if (typeof password !== 'string' || password.length < 6) fail('INVALID_REGISTER');
     if (invite !== undefined && invite !== null && (typeof invite !== 'string' || invite.length > 120)) fail('INVALID_MESSAGE');
     captureBusy = true;
+    let candidate = null;
     try {
-      const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/register', active: true });
-      await beginPending(tab.id, 'register');
-      await waitForTabComplete(tab.id);
-      // Xoá session cũ rồi ĐIỀU HƯỚNG CỨNG về /register. Không dùng tabs.reload(): nếu site đã
-      // redirect /register -> /dashboard (hay /login?redirect=/dashboard) do session cũ, reload
-      // sẽ nạp lại URL đó và tab kẹt, helper (chỉ chạy trên /register) không điền được.
-      // Xoá token rồi push đúng /register để form luôn sạch; token MỚI (nếu đăng ký tự đăng
-      // nhập) do site-bridge phát hiện để auto-add acc.
-      const cleanSession = async () => {
-        try {
-          await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); sessionStorage.clear(); } catch {} } });
-        } catch { /* Không xoá được token vẫn thử điều hướng /register. */ }
-      };
-      const currentTabUrl = async () => { try { return (await chrome.tabs.get(tab.id)).url || ''; } catch { return ''; } };
-      await cleanSession();
-      await chrome.tabs.update(tab.id, { url: SITE_ORIGIN + '/register' });
-      await waitForTabComplete(tab.id);
-      // Site có thể redirect lại nếu còn session/cookie; lặp tối đa 2 lần để chắc chắn đứng trên /register.
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const url = await currentTabUrl();
-        if (url.includes('/register') && !url.includes('/login')) break;
-        await cleanSession();
-        await chrome.tabs.update(tab.id, { url: SITE_ORIGIN + '/register' });
-        await waitForTabComplete(tab.id);
+      await resetConnection();
+      const tab = await sourceTab(SITE_ORIGIN + '/register');
+      candidate = await beginPending(tab.id, 'register');
+      if (!await waitForTabComplete(tab.id)) fail('CAPTURE_FAILED');
+      // Hard navigation destroys the old helper job, even when already on /register.
+      for (let attempt = 0; attempt < 3; attempt++) {
+        await assertPending(candidate);
+        await assertSourceTab(tab.id);
+        const cleaned = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: (key, nonce) => {
+            if (typeof nonce !== 'string' || !nonce || location.origin !== 'https://xingchiapi.com' || sessionStorage.getItem(key) !== nonce) return false;
+            localStorage.removeItem('auth_token');
+            localStorage.removeItem('refresh_token');
+            sessionStorage.clear();
+            sessionStorage.setItem(key, nonce);
+            return true;
+          },
+          args: [SOURCE_MARKER_KEY, sourceTabNonce],
+        });
+        if (cleaned?.[0]?.result !== true) fail('WRONG_TAB');
+        if (typeof cleaned?.[0]?.documentId === 'string') candidate.retiredDocumentId = cleaned[0].documentId;
+        await assertPending(candidate);
+        const current = await navigateSourceTab(tab.id, SITE_ORIGIN + '/register');
+        if (new URL(current.url).pathname === '/register') break;
       }
-      const finalUrl = await currentTabUrl();
-      if (!(finalUrl.includes('/register') && !finalUrl.includes('/login'))) {
-        registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'register-tab-unavailable' };
-        await publish();
-        return;
-      }
-      // Gửi thông tin cho content-script điền form. Mật khẩu chỉ đi qua message
-      // trong bộ nhớ, KHÔNG ghi vào storage/snapshot/log nào. Thử lại vài lần vì
-      // content-script (document_idle) có thể chưa đăng ký listener ngay sau reload.
+      const current = await assertSourceTab(tab.id);
+      await assertPending(candidate);
+      if (new URL(current.url).pathname !== '/register') fail('CAPTURE_FAILED');
+      // Preparation precedes delivery so the helper's synchronous progress is not
+      // dropped. captureBusy still blocks any session capture until delivery ends.
+      await finishPreparing(candidate);
+      registerProgress = { code: 'opened', at: Date.now(), hasSession: false };
       let delivered = false;
       for (let attempt = 0; attempt < 10 && !delivered; attempt++) {
+        await assertPending(candidate);
+        await assertSourceTab(tab.id);
         try {
-          await chrome.tabs.sendMessage(tab.id, { type: 'register:start', email, password, invite: invite || '' }, { frameId: 0 });
+          const acknowledgement = await chrome.tabs.sendMessage(tab.id, { type: 'register:start', nonce: candidate.nonce, email, password, invite: invite || '' },
+            { frameId: 0, ...(candidate.deliveryDocumentId ? { documentId: candidate.deliveryDocumentId } : {}) });
+          if (acknowledgement?.ok !== true) fail('CAPTURE_FAILED');
           delivered = true;
         } catch {
           if (attempt < 9) await new Promise((resolve) => setTimeout(resolve, 250));
         }
       }
-      if (!delivered) registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'helper-unavailable' };
-      else registerProgress = { code: 'opened', at: Date.now(), hasSession: false };
-      await finishPreparing();
+      await assertPending(candidate);
+      if (!delivered) {
+        await clearPending(candidate);
+        registerProgress = { code: 'error', at: Date.now(), hasSession: false, note: 'helper-unavailable' };
+      }
       await publish();
+    } catch (error) {
+      if (candidate) await clearPending(candidate);
+      if (error instanceof WorkerError) throw error;
+      fail('CAPTURE_FAILED');
     } finally { captureBusy = false; }
   }
 
@@ -1028,6 +1220,7 @@ importScripts('insights.js');
     if (account.status === 'ready') return { alreadyConnected: true };
     captureBusy = true;
     try {
+      await resetConnection();
       const sourceTabs = (await chrome.tabs.query({ url: `${SITE_ORIGIN}/*` }))
         .filter((tab) => tab.status === 'complete' && !isAuthPageUrl(tab.url));
       for (const tab of sourceTabs) {
@@ -1048,15 +1241,7 @@ importScripts('insights.js');
         await reconnectSession(accountId, captured.token, validToken(captured.refreshToken) ? captured.refreshToken : null, identity);
         return { reconnected: true };
       }
-      const tab = await chrome.tabs.create({ url: SITE_ORIGIN + '/login', active: true });
-      extensionLoginTabs.add(tab.id);
-      await beginPending(tab.id, 'relogin', accountId);
-      await waitForTabComplete(tab.id);
-      try {
-        await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: () => { try { localStorage.removeItem('auth_token'); } catch {} } });
-        await chrome.tabs.reload(tab.id);
-        await finishPreparing();
-      } catch { await clearPending(); fail('CAPTURE_FAILED'); }
+      const tab = await prepareLogin('relogin', accountId);
       await publish();
       return { openedLogin: true, tabId: tab.id };
     } finally { captureBusy = false; }
@@ -1736,6 +1921,7 @@ importScripts('insights.js');
 
   async function handle(message, sender) {
     await ready;
+    await sourceStartup;
     if (!trustedUI(sender)) fail('UNTRUSTED_SENDER');
     if (initializationFailed) fail('STORAGE_UNAVAILABLE');
     if (!message || typeof message.type !== 'string') fail('INVALID_MESSAGE');
@@ -1815,7 +2001,7 @@ importScripts('insights.js');
     if (message?.type === 'register:progress') {
       void ready.then(async () => {
         await expirePending();
-        if (!initializationFailed && pending?.mode === 'register' && connectionSender(sender)
+        if (!initializationFailed && pending?.mode === 'register' && connectionSender(sender) && message.nonce === pending.nonce
           && ['filled', 'submitted', 'success', 'no-session', 'captcha-timeout', 'no-submit', 'error'].includes(message.code)) {
           registerProgress = { code: message.code, at: Date.now(), hasSession: message.hasSession === true };
           await publish();
@@ -1854,8 +2040,19 @@ importScripts('insights.js');
         ? runAutomation(true, 'source', true) : runAutomation(true, 'reset');
     }).catch(() => {});
   });
-  for (const event of [chrome.runtime.onInstalled, chrome.runtime.onStartup]) event.addListener(() => {
+  chrome.runtime.onInstalled.addListener(() => {
     void ready.then(() => {
+      if (!initializationFailed) return runAutomation(true, 'startup');
+    }).catch(() => {});
+  });
+  chrome.runtime.onStartup.addListener(() => {
+    // Tab IDs can be reassigned in a new browser session, including duplicated tabs.
+    browserStarting = true;
+    sourceStartup = ready.then(async () => {
+      await forgetSourceTab(sourceTabId);
+      await clearPending();
+    }).catch(() => { initializationFailed = true; });
+    void sourceStartup.then(() => {
       if (!initializationFailed) return runAutomation(true, 'startup');
     }).catch(() => {});
   });
@@ -1883,12 +2080,18 @@ importScripts('insights.js');
     void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source'); }).catch(() => {});
   });
   chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-    if (extensionLoginTabs.has(tabId) && tab?.url && !/^\/login(\/|$)/.test(new URL(tab.url).pathname)) extensionLoginTabs.delete(tabId);
-    if (tabId < 0 || changeInfo.status !== 'complete' || !loginTab(tab)) return;
+    const onSource = loginTab(tab) && (!tab.pendingUrl || loginTab({ url: tab.pendingUrl }));
+    if (extensionLoginTabs.has(tabId) && (!onSource || !/^\/login(\/|$)/.test(new URL(tab.url).pathname))) extensionLoginTabs.delete(tabId);
+    if (sourceTabId === tabId && !onSource && !(sourceTabClaimId === tabId && initialSourceLoad(tab))) {
+      void forgetSourceTab(tabId).catch(() => {});
+      if (pending?.tabId === tabId) void clearPending(pending).then(publish).catch(() => {});
+    }
+    if (tabId < 0 || changeInfo.status !== 'complete' || !onSource || tabId === sourceTabId && (captureBusy || confirmationBusy)) return;
     void ready.then(() => { if (!initializationFailed) return runAutomation(false, 'source', true); }).catch(() => {});
   });
-  for (const event of [chrome.tabs.onRemoved]) event.addListener((tabId) => {
+  chrome.tabs.onRemoved.addListener((tabId) => {
     extensionLoginTabs.delete(tabId);
-    if (pending?.tabId === tabId) void clearPending().then(publish).catch(() => {});
+    if (sourceTabId === tabId) void forgetSourceTab(tabId).catch(() => {});
+    if (pending?.tabId === tabId) void clearPending(pending).then(publish).catch(() => {});
   });
 })();
